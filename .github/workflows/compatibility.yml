@@ -1,0 +1,25 @@
+name: Compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  redis:
+    runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ['16379:6379']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: |
+          bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
+          "$RUNNER_TEMP/iyi/bin/iyi" build src/main.iyi -o kovan
+          REFERENCE_PORT=16379 python3 tests/integration.py
+          sudo apt-get update
+          sudo apt-get install -y redis-tools
+          PATH="$RUNNER_TEMP/iyi/bin:$PATH" bash scripts/clients.sh

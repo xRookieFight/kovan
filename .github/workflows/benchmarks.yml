@@ -1,0 +1,22 @@
+name: Benchmarks
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: |
+          bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
+          "$RUNNER_TEMP/iyi/bin/iyi" build --release src/main.iyi -o kovan
+          python3 benchmarks/run.py --soak 300 | tee result.jsonl
+          python3 benchmarks/run.py --aof | tee aof.jsonl
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: measurements
+          path: '*.jsonl'

@@ -1,0 +1,12 @@
+module examples/iyi/client
+
+import src/protocol::{Resp}
+import std/socket::{IyiSocket}
+
+port = (Program.env("KOVAN_PORT") || "6379").to_i
+socket = IyiSocket.connect("127.0.0.1", port).or_panic
+socket.write(Resp.pack(["SET", "iyi", "works"])).or_panic
+raise "SET failed" unless socket.read.or_panic == "+OK\r\n"
+socket.write(Resp.pack(["GET", "iyi"])).or_panic
+raise "GET failed" unless socket.read.or_panic == Resp.bulk("works")
+socket.close

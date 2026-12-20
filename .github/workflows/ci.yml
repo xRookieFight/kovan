@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - if: runner.os != 'Windows'
+        run: |
+          bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
+          echo "$RUNNER_TEMP/iyi/bin" >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: ./scripts/bootstrap.ps1
+      - run: iyi fmt --check src tests
+      - run: iyi test tests
+      - run: iyi build --release src/main.iyi -o kovan
+      - run: python3 tests/integration.py
+        if: runner.os != 'Windows'
+      - run: python tests/integration.py
+        if: runner.os == 'Windows'
+      - shell: bash
+        run: ./kovan check-config --config kovan.example.toml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: binary-${{ matrix.os }}
+          path: |
+            kovan
+            kovan.exe
+          if-no-files-found: error
+  arm:
+    name: Linux ARM64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+          bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
+          "$RUNNER_TEMP/iyi/bin/iyi" build --release --cross-compile --target aarch64-linux-gnu src/main.iyi -o kovan
+          aarch64-linux-gnu-gcc -rdynamic kovan.o -o kovan
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./kovan check-config --config kovan.example.toml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: binary-linux-arm64
+          path: kovan
