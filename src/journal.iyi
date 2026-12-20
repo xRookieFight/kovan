@@ -13,7 +13,7 @@ import std/random::{Random}
 
 lib Sync
   {% if flag?(:win32) %}
-    fun sync = _commit(fd : Int32) : Int32
+    fun FlushFileBuffers(handle : Void*) : Int32
   {% else %}
     fun sync = fsync(fd : Int32) : Int32
   {% end %}
@@ -126,7 +126,13 @@ pub class Journal
     File.open(path, mode, 4096, 0o600) do |file|
       file.write(data)
       file.flush
-      raise "storage sync failed" if sync && Sync.sync(file.fd) != 0
+      if sync
+        {% if flag?(:win32) %}
+          raise "storage sync failed" if Sync.FlushFileBuffers(Pointer(Void).new(file.handle.to_u64)) == 0
+        {% else %}
+          raise "storage sync failed" if Sync.sync(file.fd) != 0
+        {% end %}
+      end
     end
   end
 
