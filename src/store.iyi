@@ -1,0 +1,551 @@
+module src/store
+
+import src/protocol::{Resp}
+import std/time::{Time}
+import std/text
+import std/random::{Random}
+
+pub class Entry
+  getter kind : String
+  property text : String
+  property items = [] of String
+  getter fields = {} of String => String
+  property expires = 0_i64
+  property touched = 0_i64
+  property cost = 0_i64
+
+  def initialize(@kind : String, @text : String = "")
+  end
+
+  def dump : Array(String)
+    row = [@kind, @expires.to_s]
+    case @kind
+    when "string" then row << @text
+    when "list"   then @items.each { |item| row << item }
+    else
+      @fields.each do |key, value|
+        row << key
+        row << value
+      end
+    end
+    row
+  end
+
+  def measure(key : String) : Int64
+    bytes = 96_i64 + key.bytesize + @text.bytesize
+    @items.each { |item| bytes += item.bytesize + 16 }
+    @fields.each { |k, v| bytes += k.bytesize + v.bytesize + 32 }
+    bytes
+  end
+end
+
+pub class Store
+  getter data = {} of String => Entry
+  getter dirty = {} of String => Bool
+  getter used = 0_i64
+  getter evicted = 0_i64
+  @clock = 0_i64
+
+  def get(key : String) : Entry?
+    entry = @data[key]?
+    if entry
+      if entry.expires != 0 && entry.expires <= Time.utc.to_unix_ms
+        drop(key)
+        return nil
+      end
+      @clock += 1
+      entry.touched = @clock
+    end
+    entry
+  end
+
+  def drop(key : String) : Bool
+    previous = @data.delete(key)
+    return false unless previous
+    @used -= previous.cost
+    @dirty[key] = true
+    true
+  end
+
+  def put(key : String, item : Entry) : Nil
+    if old = @data[key]?
+      @used -= old.cost
+    end
+    @clock += 1
+    item.touched = @clock
+    item.cost = item.measure(key)
+    @data[key] = item
+    @used += item.cost
+    @dirty[key] = true
+  end
+
+  def purge : Nil
+    now = Time.utc.to_unix_ms
+    @data.keys.each do |key|
+      item = @data[key]
+      drop(key) if item.expires != 0 && item.expires <= now
+    end
+  end
+
+  def evict : Nil
+    oldest = @clock + 1
+    victim = ""
+    @data.each do |key, item|
+      if item.touched < oldest
+        oldest = item.touched
+        victim = key
+      end
+    end
+    @evicted += 1 if drop(victim)
+  end
+
+  def self.matches?(pattern : String, value : String) : Bool
+    p = 0
+    v = 0
+    star = -1
+    retry_at = 0
+    while v < value.bytesize
+      if p < pattern.bytesize && pattern[p] == '*'
+        star = p
+        p += 1
+        retry_at = v
+      elsif p < pattern.bytesize && (pattern[p] == '?' || pattern[p] == value[v])
+        p += 1
+        v += 1
+      elsif star >= 0
+        retry_at += 1
+        v = retry_at
+        p = star + 1
+      else
+        return false
+      end
+    end
+    while p < pattern.bytesize && pattern[p] == '*'
+      p += 1
+    end
+    p == pattern.bytesize
+  end
+
+  def self.number(s : String) : Int64?
+    n = s.to_i64?
+    return nil unless n && n.to_s == s
+    n
+  end
+
+  def self.bounds(first : Int32, last : Int32, length : Int32) : {Int32, Int32}
+    left = first < 0 ? length + first : first
+    right = last < 0 ? length + last : last
+    left = 0 if left < 0
+    right = length - 1 if right >= length
+    return {0, 0} if right < left
+    {left, right - left + 1}
+  end
+
+  def wrong : String
+    "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+  end
+
+  def invalid : String
+    Resp.error("value is not an integer or out of range")
+  end
+
+  def syntax : String
+    Resp.error("syntax error")
+  end
+
+  def execute(a : Array(String)) : String
+    cmd = a[0]
+    n = a.size
+    ok = "+OK\r\n"
+    case cmd
+    when "DBSIZE", "FLUSHDB", "RANDOMKEY", "KEYS", "SCAN"
+      purge
+      keys = @data.keys
+      case cmd
+      when "DBSIZE" then return Resp.integer(keys.size)
+      when "FLUSHDB"
+        keys.each { |key| drop(key) }
+        return ok
+      when "RANDOMKEY"
+        return keys.empty? ? Resp.null : Resp.bulk(keys[Random.rand(keys.size)])
+      when "KEYS" then return Resp.pack(keys.select { |key| Store.matches?(a[1], key) })
+      end
+      cursor = a[1].to_i?
+      return invalid unless cursor && cursor >= 0
+      count = 10
+      pattern = "*"
+      i = 2
+      while i < n
+        return syntax if i + 1 >= n
+        case a[i].upcase
+        when "MATCH" then pattern = a[i + 1]
+        when "COUNT" then count = a[i + 1].to_i? || 0
+        else              return syntax
+        end
+        i += 2
+      end
+      return invalid if count <= 0
+      page = cursor >= keys.size ? [] of String : keys[cursor, count < keys.size - cursor ? count : keys.size - cursor]
+      after = cursor + page.size
+      return Resp.array([Resp.bulk(after >= keys.size ? "0" : after.to_s), Resp.pack(page.select { |key| Store.matches?(pattern, key) })])
+    when "MSET"
+      return syntax if n % 2 == 0
+      i = 1
+      while i < n
+        put(a[i], Entry.new("string", a[i + 1]))
+        i += 2
+      end
+      return ok
+    when "MGET", "EXISTS", "DEL"
+      replies = [] of String
+      hits = 0
+      a[1, n - 1].each do |key|
+        item = get(key)
+        if cmd == "MGET"
+          replies << (item && item.kind == "string" ? Resp.bulk(item.text) : Resp.null)
+        elsif item
+          hits += 1
+          drop(key) if cmd == "DEL"
+        end
+      end
+      return cmd == "MGET" ? Resp.array(replies) : Resp.integer(hits)
+    end
+
+    key = a[1]
+    item = get(key)
+    case cmd
+    when "TYPE" then return "+#{item ? item.kind : "none"}\r\n"
+    when "RENAME", "RENAMENX"
+      return Resp.error("no such key") unless item
+      return Resp.integer(0) if cmd == "RENAMENX" && get(a[2])
+      drop(key)
+      put(a[2], item)
+      return cmd == "RENAME" ? ok : Resp.integer(1)
+    when "TTL", "PTTL"
+      return Resp.integer(-2) unless item
+      return Resp.integer(-1) if item.expires == 0
+      left = item.expires - Time.utc.to_unix_ms
+      return Resp.integer(cmd == "TTL" ? (left + 500) // 1000 : left)
+    when "PERSIST"
+      return Resp.integer(0) unless item && item.expires != 0
+      item.expires = 0_i64
+      put(key, item)
+      return Resp.integer(1)
+    when "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"
+      delay = Store.number(a[2])
+      return invalid unless delay && delay <= 9000000000000000_i64
+      return Resp.integer(0) unless item
+      delay = 0_i64 if delay < 0
+      delay *= 1000 if cmd.starts_with?("EX")
+      now = Time.utc.to_unix_ms
+      delay += now unless cmd.ends_with?("AT")
+      if delay <= now
+        drop(key)
+      else
+        item.expires = delay
+        put(key, item)
+      end
+      return Resp.integer(1)
+    when "SET", "SETEX", "SETNX"
+      return set_value(a, item)
+    end
+    if cmd.starts_with?("H")
+      return hash_command(a, item)
+    elsif cmd.starts_with?("L") || cmd.starts_with?("R")
+      return list_command(a, item)
+    elsif cmd.starts_with?("Z")
+      return sorted_command(a, item)
+    elsif cmd.starts_with?("S") && cmd != "STRLEN"
+      return set_command(a, item)
+    end
+
+    return wrong if item && item.kind != "string"
+    case cmd
+    when "GET", "GETDEL"
+      return Resp.null unless item
+      drop(key) if cmd == "GETDEL"
+      return Resp.bulk(item.text)
+    when "STRLEN" then return Resp.integer(item ? item.text.bytesize : 0)
+    when "APPEND"
+      value = item || Entry.new("string")
+      value.text += a[2]
+      put(key, value)
+      return Resp.integer(value.text.bytesize)
+    else
+      value = item || Entry.new("string", "0")
+      result = increment(value.text, n == 3 ? a[2] : "1", cmd.starts_with?("DECR"))
+      return invalid unless result
+      value.text = result.to_s
+      put(key, value)
+      return Resp.integer(result)
+    end
+  end
+
+  private def increment(old : String, delta : String, subtract : Bool) : Int64?
+    base = Store.number(old)
+    change = Store.number(delta)
+    return nil unless base && change
+    sum = subtract ? base &- change : base &+ change
+    return nil if change != 0 && ((sum < base) != ((change < 0) != subtract))
+    sum
+  end
+
+  private def set_value(a : Array(String), old : Entry?) : String
+    nx = a[0] == "SETNX"
+    xx = false
+    previous = false
+    keep = false
+    deadline = 0_i64
+    i = 3
+    if a[0] == "SETEX"
+      seconds = Store.number(a[2])
+      return invalid unless seconds && seconds > 0 && seconds <= 9000000000000000_i64
+      deadline = Time.utc.to_unix_ms + seconds * 1000
+      i = 4
+    end
+    while i < a.size
+      case a[i].upcase
+      when "NX"      then nx = true
+      when "XX"      then xx = true
+      when "GET"     then previous = true
+      when "KEEPTTL" then keep = true
+      when "PX", "EX"
+        return syntax if i + 1 >= a.size || deadline != 0
+        duration = Store.number(a[i + 1])
+        return invalid unless duration && duration > 0 && duration <= 9000000000000000_i64
+        deadline = Time.utc.to_unix_ms + duration * (a[i].upcase == "EX" ? 1000 : 1)
+        i += 1
+      else return syntax
+      end
+      i += 1
+    end
+    return syntax if (nx && xx) || (keep && deadline != 0)
+    return wrong if previous && old && old.kind != "string"
+    reply = previous && old ? Resp.bulk(old.text) : Resp.null
+    if (nx && old) || (xx && !old)
+      return a[0] == "SETNX" ? Resp.integer(0) : reply
+    end
+    value = Entry.new("string", a[0] == "SETEX" ? a[3] : a[2])
+    value.expires = keep && old ? old.expires : deadline
+    put(a[1], value)
+    return Resp.integer(1) if a[0] == "SETNX"
+    previous ? reply : "+OK\r\n"
+  end
+
+  private def hash_command(a : Array(String), item : Entry?) : String
+    return wrong if item && item.kind != "hash"
+    value = item || Entry.new("hash")
+    fields = value.fields
+    count = 0
+    case a[0]
+    when "HGET"
+      field = fields[a[2]]?
+      return field ? Resp.bulk(field) : Resp.null
+    when "HGETALL"
+      pairs = [] of String
+      fields.each do |field, stored|
+        pairs << field
+        pairs << stored
+      end
+      return Resp.pack(pairs)
+    when "HEXISTS" then return Resp.integer(fields.has_key?(a[2]) ? 1 : 0)
+    when "HKEYS"   then return Resp.pack(fields.keys)
+    when "HVALS"   then return Resp.pack(fields.values)
+    when "HLEN"    then return Resp.integer(fields.size)
+    when "HMGET"
+      result = [] of String
+      a[2, a.size - 2].each do |key|
+        field = fields[key]?
+        result << (field ? Resp.bulk(field) : Resp.null)
+      end
+      return Resp.array(result)
+    when "HINCRBY"
+      sum = increment(fields[a[2]]? || "0", a[3], false)
+      return invalid unless sum
+      fields[a[2]] = sum.to_s
+      put(a[1], value)
+      return Resp.integer(sum)
+    when "HDEL"
+      a[2, a.size - 2].each { |field| count += 1 if fields.delete(field) }
+    when "HSET"
+      return syntax unless a.size % 2 == 0
+      i = 2
+      while i < a.size
+        count += 1 unless fields.has_key?(a[i])
+        fields[a[i]] = a[i + 1]
+        i += 2
+      end
+    end
+    fields.size == 0 ? drop(a[1]) : put(a[1], value)
+    Resp.integer(count)
+  end
+
+  private def list_command(a : Array(String), item : Entry?) : String
+    return wrong if item && item.kind != "list"
+    value = item || Entry.new("list")
+    list = value.items
+    cmd = a[0]
+    case cmd
+    when "LLEN" then return Resp.integer(list.size)
+    when "LPUSH", "RPUSH"
+      a[2, a.size - 2].each do |s|
+        cmd == "LPUSH" ? list.unshift(s) : list << s
+      end
+      put(a[1], value)
+      return Resp.integer(list.size)
+    when "LPOP", "RPOP"
+      return Resp.null if list.empty?
+      count = a.size == 3 ? a[2].to_i? : 1
+      return invalid unless count && count >= 0
+      return Resp.array([] of String) if count == 0
+      removed = [] of String
+      while removed.size < count && !list.empty?
+        removed << (cmd == "LPOP" ? list.shift : list.pop)
+      end
+      list.empty? ? drop(a[1]) : put(a[1], value)
+      return a.size == 3 ? Resp.pack(removed) : Resp.bulk(removed[0])
+    end
+    index = a[2].to_i?
+    return invalid unless index
+    if cmd == "LRANGE"
+      last = a[3].to_i?
+      return invalid unless last
+      start, length = Store.bounds(index, last, list.size)
+      return Resp.pack(list[start, length])
+    end
+    if cmd == "LREM"
+      removed = 0
+      kept = [] of String
+      (index < 0 ? list.reversed : list).each do |s|
+        if s == a[3] && (index == 0 || removed < index || -removed > index)
+          removed += 1
+        else
+          kept << s
+        end
+      end
+      if removed > 0
+        value.items = index < 0 ? kept.reversed : kept
+        kept.empty? ? drop(a[1]) : put(a[1], value)
+      end
+      return Resp.integer(removed)
+    end
+    index += list.size if index < 0
+    if index < 0 || index >= list.size
+      return Resp.null if cmd == "LINDEX"
+      return Resp.error(item ? "index out of range" : "no such key")
+    end
+    return Resp.bulk(list[index]) if cmd == "LINDEX"
+    list[index] = a[3]
+    put(a[1], value)
+    "+OK\r\n"
+  end
+
+  private def set_command(a : Array(String), item : Entry?) : String
+    return wrong if item && item.kind != "set"
+    value = item || Entry.new("set")
+    members = value.fields
+    cmd = a[0]
+    case cmd
+    when "SCARD"     then return Resp.integer(members.size)
+    when "SISMEMBER" then return Resp.integer(members.has_key?(a[2]) ? 1 : 0)
+    when "SMEMBERS"  then return Resp.pack(members.keys)
+    when "SUNION", "SDIFF", "SINTER"
+      result = {} of String => Bool
+      members.keys.each { |m| result[m] = true }
+      a[2, a.size - 2].each do |key|
+        other = get(key)
+        return wrong if other && other.kind != "set"
+        if cmd == "SUNION"
+          other.fields.keys.each { |m| result[m] = true } if other
+        else
+          result.keys.each do |m|
+            found = other && other.fields.has_key?(m)
+            result.delete(m) if cmd == "SINTER" ? !found : found
+          end
+        end
+      end
+      return Resp.pack(result.keys)
+    when "SPOP"
+      return Resp.null if members.size == 0
+      member = members.keys[Random.rand(members.size)]
+      members.delete(member)
+      members.size == 0 ? drop(a[1]) : put(a[1], value)
+      return Resp.bulk(member)
+    end
+    count = 0
+    a[2, a.size - 2].each do |m|
+      if cmd == "SADD"
+        count += 1 unless members.has_key?(m)
+        members[m] = ""
+      elsif members.delete(m)
+        count += 1
+      end
+    end
+    if count > 0
+      members.size == 0 ? drop(a[1]) : put(a[1], value)
+    end
+    Resp.integer(count)
+  end
+
+  private def score_text(number : Float64) : String
+    text = number.to_s
+    text.ends_with?(".0") ? text[0, text.bytesize - 2] : text
+  end
+
+  private def sorted_command(a : Array(String), item : Entry?) : String
+    return wrong if item && item.kind != "zset"
+    value = item || Entry.new("zset")
+    scores = value.fields
+    cmd = a[0]
+    case cmd
+    when "ZCARD" then return Resp.integer(scores.size)
+    when "ZSCORE"
+      score = scores[a[2]]?
+      return score ? Resp.bulk(score) : Resp.null
+    when "ZADD", "ZINCRBY"
+      return syntax unless a.size % 2 == 0
+      pending = {} of String => String
+      count = 0
+      i = 2
+      while i < a.size
+        number = a[i].to_f?
+        return Resp.error("value is not a valid float") unless number
+        key = a[i + 1]
+        number += (scores[key]? || "0").to_f? || 0.0 if cmd == "ZINCRBY"
+        return Resp.error("score out of range") unless number <= 1.7976931348623157e308 && number >= -1.7976931348623157e308
+        count += 1 unless scores.has_key?(key) || pending.has_key?(key)
+        pending[key] = score_text(number)
+        i += 2
+      end
+      pending.each { |member, score| scores[member] = score }
+      put(a[1], value)
+      return cmd == "ZADD" ? Resp.integer(count) : Resp.bulk(scores[a[3]])
+    when "ZREM"
+      removed = 0
+      a[2, a.size - 2].each { |m| removed += 1 if scores.delete(m) }
+      scores.size == 0 ? drop(a[1]) : put(a[1], value)
+      return Resp.integer(removed)
+    end
+    ordered = scores.keys.sorted do |x, y|
+      left = scores[x].to_f? || 0.0
+      right = scores[y].to_f? || 0.0
+      left == right ? (x <=> y) : (left < right ? -1 : 1)
+    end
+    if cmd == "ZRANK"
+      rank = ordered.index(a[2])
+      return rank ? Resp.integer(rank) : Resp.null
+    end
+    first = a[2].to_i?
+    last = a[3].to_i?
+    return invalid unless first && last
+    return syntax if a.size == 5 && a[4].upcase != "WITHSCORES"
+    ordered = ordered.reversed if cmd == "ZREVRANGE"
+    start, length = Store.bounds(first, last, ordered.size)
+    entries = [] of String
+    ordered[start, length].each do |m|
+      entries << m
+      entries << scores[m] if a.size == 5
+    end
+    Resp.pack(entries)
+  end
+end

@@ -1,0 +1,13 @@
+module tests/engine_test
+
+import src/config::{Config}
+import src/engine::{Engine}
+
+engine = Engine.new(Config.new(["--aof-enabled", "false"]))
+a = engine.connect
+b = engine.connect
+engine.command(a, ["WATCH", "x"])
+engine.command(b, ["SET", "x", "1"])
+engine.command(a, ["MULTI"])
+engine.command(a, ["INCR", "x"])
+raise "watch" unless engine.command(a, ["EXEC"]) == "*-1\r\n"

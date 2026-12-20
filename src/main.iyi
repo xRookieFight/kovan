@@ -1,0 +1,68 @@
+module src/main
+
+import src/config::{Config}
+import src/journal::{Journal}
+import src/server::{Server}
+import src/protocol::{Resp}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import std/tls::{TlsClient}
+
+def client(io : IyiSocket | TlsClient, config : Config, mode : String) : Nil
+  defer io.close
+  io.read_timeout_ms = 3000
+  unless config.password.empty?
+    io.write(Resp.pack(["AUTH", config.password]))
+    raise "authentication failed" unless io.read == "+OK\r\n"
+  end
+  if mode == "benchmark"
+    batch = Resp.pack(["PING"]) * 100
+    start = Time.utc.to_unix_ms
+    100.times do
+      io.write(batch)
+      response = ""
+      while response.bytesize < 700
+        bytes = io.read.or_panic
+        raise "unexpected EOF" if bytes.empty?
+        response += bytes
+      end
+      raise "invalid response" unless response == "+PONG\r\n" * 100
+    end
+    puts "10000 pipelined PINGs in #{Time.utc.to_unix_ms - start} ms"
+  else
+    args = config.args
+    args.shift
+    args = ["PING"] if args.empty? || mode == "ping"
+    io.write(Resp.pack(args))
+    reply = io.read.or_panic
+    raise "ping failed" if mode == "ping" && reply != "+PONG\r\n"
+    print reply
+    exit(1) if reply.starts_with?("-")
+  end
+end
+
+config = Config.new(Program.args)
+mode = config.args.first? || "serve"
+case mode
+when "--version" then puts "Kovan 1.0.0"
+when "--help"
+  puts "kovan [serve|ping|cli|benchmark|check-config|check-snapshot|check-aof]"
+  puts "Options: --config PATH --bind HOST --port PORT --directory DIR"
+  puts "Use kovan cli -- COMMAND [ARGS] to send a request."
+when "check-config" then puts "Configuration OK"
+when "check-snapshot", "check-aof"
+  journal = Journal.new(config)
+  journal.verify(config["directory"] + (mode == "check-aof" ? "/append.kvn" : "/dump.kvn"))
+  puts "Storage OK"
+when "cli", "ping", "benchmark"
+  host = config["bind"]
+  host = "127.0.0.1" if host == "0.0.0.0"
+  port = config.int("port")
+  if config.enabled("tls_enabled")
+    client(TlsClient.connect(host, port, timeout_ms: 3000).or_panic, config, mode)
+  else
+    client(IyiSocket.connect(host, port, timeout_ms: 3000).or_panic, config, mode)
+  end
+when "serve" then Server.new(config).run
+else              raise "unknown command"
+end

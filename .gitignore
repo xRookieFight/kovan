@@ -1,0 +1,16 @@
+/kovan
+/kovan.exe
+/data/
+/dist/
+/build/
+/kovan.toml
+.env
+*.pem
+*.key
+*.kvn
+*.log
+.venv/
+__pycache__/
+.DS_Store
+.idea/
+.vscode/

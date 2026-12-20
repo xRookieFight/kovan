@@ -1,0 +1,176 @@
+@[Unsafe("The durability barrier calls the platform file descriptor sync function")]
+module src/journal
+
+import src/store::{Entry, Store}
+import src/protocol::{Resp}
+import src/config::{Config}
+import std/digest::{CRC32}
+import std/file::{File}
+import std/dir::{Dir}
+import std/text
+import std/time::{Time}
+import std/random::{Random}
+
+lib Sync
+  {% if flag?(:win32) %}
+    fun sync = _commit(fd : Int32) : Int32
+  {% else %}
+    fun sync = fsync(fd : Int32) : Int32
+  {% end %}
+end
+
+pub class Journal
+  getter stores : Array(Store)
+  getter offset = 0_i64
+  getter last_save = 0_i64
+  getter id = Random::Secure.hex(20)
+  @history = [] of String
+  @history_size = 0_i64
+  @pending = false
+  @last_sync = 0_i64
+  @snapshot : String
+  @log : String
+  @backlog : Int64
+
+  def initialize(@config : Config)
+    @stores = Array(Store).new(@config.int("databases")) { Store.new }
+    @snapshot = @config["directory"] + "/dump.kvn"
+    @log = @config["directory"] + "/append.kvn"
+    @backlog = @config.bytes("backlog_size")
+  end
+
+  def image : String
+    rows = [Resp.pack(["RESET"])]
+    @stores.each_with_index do |db, index|
+      db.data.each do |key, value|
+        rows << Resp.pack([index.to_s, key] + value.dump)
+      end
+    end
+    rows.join("")
+  end
+
+  def record(batch : String) : String
+    "KV1 #{batch.bytesize} #{CRC32.hexdigest(batch)}\r\n" + batch
+  end
+
+  def restore(batch : String) : Nil
+    pos = 0
+    while pos < batch.bytesize
+      frame = Resp.read(batch, pos)
+      raise "invalid storage frame" unless frame.is_a?(Tuple)
+      row, pos = frame
+      if row[0] == "RESET"
+        @stores = Array(Store).new(@config.int("databases")) { Store.new }
+        next
+      end
+      index = row[0].to_i?
+      raise "invalid database" unless index && index >= 0 && index < @stores.size && row.size >= 2
+      db = @stores[index]
+      key = row[1]
+      if row.size == 2
+        db.drop(key)
+      else
+        raise "invalid storage entry" unless row.size >= 5
+        item = Entry.new(row[2])
+        item.expires = row[3].to_i64? || raise "invalid expiration"
+        case item.kind
+        when "string" then item.text = row[4]
+        when "list"   then item.items = row[4, row.size - 4]
+        when "hash", "set", "zset"
+          raise "invalid fields" if row.size % 2 != 0
+          i = 4
+          while i < row.size
+            item.fields[row[i]] = row[i + 1]
+            i += 2
+          end
+        else raise "unknown data type"
+        end
+        db.put(key, item)
+      end
+      db.dirty.clear
+    end
+  end
+
+  def verify(path : String) : Nil
+    data = File.read(path)
+    raise "empty persistence file" if data.empty?
+    pos = 0
+    while pos < data.bytesize
+      stop = data.byte_index("\r\n", pos)
+      raise "incomplete storage header" unless stop
+      header = data[pos, stop - pos].split(' ')
+      raise "unknown storage format" unless header.size == 3 && header[0] == "KV1"
+      count = header[1].to_i?
+      pos = stop + 2
+      raise "incomplete storage record" unless count && count > 0 && count <= data.bytesize - pos
+      batch = data[pos, count]
+      raise "checksum mismatch" unless CRC32.hexdigest(batch) == header[2]
+      restore(batch)
+      pos += count
+    end
+  end
+
+  def open : Nil
+    return unless @config.enabled("snapshot_enabled") || @config.enabled("aof_enabled")
+    Dir.mkdir_p(@config["directory"], 0o700)
+    if @config.enabled("aof_enabled") && File.exists?(@log)
+      verify(@log)
+    else
+      verify(@snapshot) if @config.enabled("snapshot_enabled") && File.exists?(@snapshot)
+      save(true) if @config.enabled("aof_enabled")
+    end
+    @last_save = Time.utc.to_unix_ms // 1000
+  end
+
+  private def write(path : String, mode : String, data : String, sync : Bool) : Nil
+    File.open(path, mode, 4096, 0o600) do |file|
+      file.write(data)
+      file.flush
+      raise "storage sync failed" if sync && Sync.sync(file.fd) != 0
+    end
+  end
+
+  def save(aof : Bool = false) : Nil
+    Dir.mkdir_p(@config["directory"], 0o700)
+    path = aof ? @log : @snapshot
+    tmp = path + "." + Random::Secure.hex(8)
+    write(tmp, "w", record(image), true)
+    File.rename(tmp, path)
+    @last_save = Time.utc.to_unix_ms // 1000 unless aof
+  end
+
+  def tick(force : Bool = false) : Nil
+    now = Time.utc.to_unix_ms
+    if @pending && (force || now - @last_sync >= 1000)
+      write(@log, "a", "", true)
+      @last_sync = now
+      @pending = false
+    end
+    if @config.enabled("snapshot_enabled") && (force || now // 1000 - @last_save >= @config.int("snapshot_interval"))
+      save
+    end
+  end
+
+  def commit(batch : String) : Nil
+    return if batch.empty?
+    if @config.enabled("aof_enabled")
+      policy = @config["aof_fsync"]
+      write(@log, "a", record(batch), policy == "always")
+      @pending = true if policy == "everysec"
+    end
+    @offset += 1
+    @history << batch
+    @history_size += batch.bytesize
+    while @history_size > @backlog
+      @history_size -= @history.shift.bytesize
+    end
+  end
+
+  def sync(id : String, since : Int64) : String
+    if id == @id && since >= @offset - @history.size && since <= @offset
+      @history.last((@offset - since).to_i32).join("")
+    else
+      image
+    end
+  end
+end

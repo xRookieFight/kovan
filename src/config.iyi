@@ -1,0 +1,116 @@
+module src/config
+
+import std/toml::{TOML}
+import std/text
+
+pub class Config
+  getter values = {} of String => String
+  getter args = [] of String
+  getter password : String
+
+  def initialize(argv : Array(String))
+    options = {} of String => String
+    path = ""
+    i = 0
+    while i < argv.size
+      opt = argv[i]
+      if opt == "--"
+        @args = argv[i + 1, argv.size - i - 1]
+        break
+      elsif opt.starts_with?("--") && opt != "--version" && opt != "--help"
+        i += 1
+        raise "missing value for #{opt}" unless i < argv.size
+        if opt == "--config"
+          path = argv[i]
+        else
+          options[opt[2, opt.bytesize - 2].split('-').join("_")] = argv[i]
+        end
+      else
+        @args << opt
+      end
+      i += 1
+    end
+    @values = {
+      "bind" => "127.0.0.1", "port" => "6379", "databases" => "16",
+      "timeout" => "300", "max_connections" => "10000", "max_memory" => "512mb",
+      "eviction_policy" => "allkeys-lru", "directory" => "./data",
+      "snapshot_enabled" => "true", "snapshot_interval" => "900",
+      "aof_enabled" => "true", "aof_fsync" => "everysec",
+      "password_env" => "KOVAN_PASSWORD", "protected_mode" => "true",
+      "tls_enabled" => "false", "cert" => "", "key" => "",
+      "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
+      "metrics_enabled" => "false", "metrics_port" => "9121",
+      "log_level" => "info", "log_format" => "text",
+    }
+    unless path.empty?
+      doc = TOML.parse?(File.read(path))
+      raise "invalid TOML" unless doc
+      doc.as_h.each do |section, table|
+        table.as_h.each do |key, value|
+          name = section == "metrics" ? "metrics_" + key : key
+          raise "unknown option #{name}" unless @values.has_key?(name)
+          @values[name] = value.as_s? || value.to_s
+        end
+      end
+    end
+    @values.keys.each do |name|
+      if v = Program.env("KOVAN_" + name.upcase)
+        @values[name] = v
+      end
+    end
+    options.each do |name, value|
+      raise "unknown option #{name}" unless @values.has_key?(name)
+      @values[name] = value
+    end
+    @password = Program.env(@values["password_env"]) || ""
+    validate
+  end
+
+  def [](key : String) : String
+    @values[key]
+  end
+
+  def int(key : String) : Int32
+    @values[key].to_i? || 0
+  end
+
+  def enabled(key : String) : Bool
+    @values[key] == "true"
+  end
+
+  def bytes(key : String) : Int64
+    raw = @values[key].downcase
+    factor = 1_i64
+    if raw.ends_with?("mb") || raw.ends_with?("gb") || raw.ends_with?("kb")
+      factor = raw.ends_with?("mb") ? 1048576_i64 : (raw.ends_with?("gb") ? 1073741824_i64 : 1024_i64)
+      raw = raw[0, raw.bytesize - 2]
+    end
+    n = raw.to_i64?
+    raise "invalid #{key}" unless n && n > 0 && n <= 9223372036854775807_i64 // factor
+    n * factor
+  end
+
+  def validate : Nil
+    ["port", "primary_port", "metrics_port"].each do |key|
+      raise "invalid #{key}" unless int(key) > 0 && int(key) <= 65535
+    end
+    ["databases", "max_connections", "timeout", "snapshot_interval"].each do |key|
+      raise "invalid #{key}" unless int(key) > 0 && int(key) <= 1000000
+    end
+    raise "too many databases" if int("databases") > 1024
+    ["snapshot_enabled", "aof_enabled", "protected_mode", "metrics_enabled", "tls_enabled"].each do |key|
+      raise "invalid #{key}" unless ["true", "false"].includes?(@values[key])
+    end
+    bytes("max_memory")
+    bytes("backlog_size")
+    raise "invalid persistence directory" if @values["directory"].empty?
+    raise "invalid fsync policy" unless ["always", "everysec", "no"].includes?(@values["aof_fsync"])
+    raise "invalid eviction policy" unless ["allkeys-lru", "noeviction"].includes?(@values["eviction_policy"])
+    if enabled("protected_mode") && @password.empty? && !["127.0.0.1", "::1", "localhost"].includes?(@values["bind"])
+      raise "set a password before binding to a public interface"
+    end
+    if enabled("tls_enabled") && (@values["cert"].empty? || @values["key"].empty?)
+      raise "TLS requires cert and key"
+    end
+  end
+end

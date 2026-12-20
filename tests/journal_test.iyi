@@ -1,0 +1,9 @@
+module tests/journal_test
+
+import src/journal::{Journal}
+import src/config::{Config}
+
+journal = Journal.new(Config.new(["--config", "kovan.example.toml"]))
+journal.stores[0].execute(["SET", "a", "abc"])
+journal.restore(journal.image)
+raise "restore" unless journal.stores[0].execute(["GET", "a"]) == "$3\r\nabc\r\n"

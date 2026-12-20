@@ -1,0 +1,211 @@
+module src/server
+
+import src/config::{Config}
+import src/engine::{Engine, Session}
+import src/protocol::{Resp}
+import std/socket::{IyiSocket}
+import std/signal::{Signal}
+import std/tls::{TlsServer, TlsServerConfig, TlsClient}
+import std/text
+
+pub class Server
+  @engine : Engine
+  @tls : TlsServerConfig?
+  @sockets = {} of Int64 => IyiSocket
+
+  def initialize(@config : Config)
+    @engine = Engine.new(@config)
+    if @config.enabled("tls_enabled")
+      @tls = TlsServerConfig.from_pem(File.read(@config["cert"]), File.read(@config["key"])).or_panic
+    end
+  end
+
+  def log(message : String) : Nil
+    return if @config["log_level"] == "silent"
+    if @config["log_format"] == "json"
+      puts "{\"level\":\"info\",\"message\":\"#{message}\"}"
+    else
+      puts message
+    end
+  end
+
+  def run : Nil
+    @engine.journal.open
+    listener = IyiSocket.listen(@config["bind"], @config.int("port"))
+    metrics = @config.enabled("metrics_enabled") ? IyiSocket.listen("127.0.0.1", @config.int("metrics_port")) : nil
+    log("Kovan ready on port #{listener.local_port}")
+    group do |g|
+      g.spawn do
+        Signal.wait(Signal::INT, Signal::TERM)
+        @engine.stopping = true
+        listener.close
+        metrics.close if metrics
+        @sockets.values.each { |socket| socket.close }
+        0
+      end
+      g.spawn do
+        until @engine.stopping
+          sleep(250)
+          @engine.maintain
+        end
+        0
+      end
+      g.spawn do
+        until @engine.stopping
+          replicate unless @engine.primary.empty?
+          sleep(100)
+        end
+        0
+      end
+      if metrics
+        g.spawn do
+          export_metrics(metrics)
+          0
+        end
+      end
+      until @engine.stopping
+        accepted = listener.accept
+        if accepted.is_a?(IyiSocket)
+          socket = accepted
+          if @sockets.size >= @config.int("max_connections")
+            socket.close
+          else
+            session = @engine.connect
+            @sockets[session.id] = socket
+            g.spawn do
+              serve(socket, session)
+              0
+            end
+          end
+        elsif !@engine.stopping
+          sleep(10)
+        end
+      end
+    end
+    @engine.journal.tick(true)
+    log("Kovan stopped")
+  end
+
+  private def serve(socket : IyiSocket, c : Session) : Nil
+    defer socket.close
+    defer @sockets.delete(c.id)
+    socket.read_timeout_ms = @config.int("timeout") * 1000
+    socket.write_timeout_ms = 5000
+    if tls = @tls
+      stream = TlsServer.over(socket, tls)
+      unless stream.is_a?(TlsServer)
+        @engine.disconnect(c)
+        return
+      end
+      exchange(stream, c)
+    else
+      exchange(socket, c)
+    end
+  end
+
+  private def exchange(io : IyiSocket | TlsServer, c : Session) : Nil
+    group do |g|
+      g.spawn do
+        loop do
+          reply = c.messages.receive
+          break unless reply.is_a?(String)
+          break unless io.write(reply).is_a?(Int32)
+        end
+        io.close
+        0
+      end
+      read_requests(io, c)
+      @engine.disconnect(c)
+    end
+  end
+
+  private def read_requests(io : IyiSocket | TlsServer, c : Session) : Nil
+    data = ""
+    until @engine.stopping || c.quit
+      part = io.read(16384)
+      break unless part.is_a?(String) && !part.empty?
+      data += part
+      pos = 0
+      output = [] of String
+      while pos < data.bytesize
+        frame = Resp.read(data, pos)
+        break if frame.nil?
+        if frame.is_a?(Bool)
+          output << Resp.error("Protocol error")
+          c.quit = true
+          break
+        end
+        args, pos = frame
+        output << @engine.command(c, args)
+        break if c.quit
+        if output.size == 64
+          c.messages.send(output.join(""))
+          output = [] of String
+        end
+      end
+      c.messages.send(output.join("")) unless output.empty?
+      data = data[pos, data.bytesize - pos]
+    end
+  end
+
+  private def export_metrics(listener : IyiSocket) : Nil
+    until @engine.stopping
+      client = listener.accept
+      if client.is_a?(IyiSocket)
+        client.read_timeout_ms = 1000
+        client.write_timeout_ms = 1000
+        client.read(4096)
+        payload = @engine.metrics
+        client.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n#{payload}")
+        client.close
+      end
+    end
+  end
+
+  private def replicate : Nil
+    host = @engine.primary
+    port = @engine.primary_port
+    socket = IyiSocket.connect(host, port, timeout_ms: 1000)
+    return unless socket.is_a?(IyiSocket)
+    defer socket.close
+    socket.read_timeout_ms = 3000
+    socket.write_timeout_ms = 3000
+    if @tls
+      secured = TlsClient.over(socket, host)
+      return unless secured.is_a?(TlsClient)
+      sync_from(secured, host, port)
+    else
+      sync_from(socket, host, port)
+    end
+  end
+
+  private def sync_from(io : IyiSocket | TlsClient, host : String, port : Int32) : Nil
+    unless @config.password.empty?
+      io.write(Resp.pack(["AUTH", @config.password]))
+      return unless io.read == "+OK\r\n"
+    end
+    io.write(Resp.pack(["PSYNC", @engine.upstream_id, @engine.upstream_offset.to_s]))
+    data = ""
+    loop do
+      part = io.read(65536)
+      return unless part.is_a?(String) && !part.empty?
+      data += part
+      frame = Resp.read(data)
+      next if frame.nil?
+      return unless frame.is_a?(Tuple)
+      return unless @engine.primary == host && @engine.primary_port == port
+      args = frame[0]
+      return unless args.size == 3
+      offset = args[1].to_i64?
+      return unless offset
+      unless args[2].empty?
+        @engine.journal.restore(args[2])
+        @engine.journal.commit(args[2])
+        @engine.clients.each_value { |client| client.changed = true if client.watched.size > 0 }
+      end
+      @engine.upstream_id = args[0]
+      @engine.upstream_offset = offset
+      return
+    end
+  end
+end

@@ -1,0 +1,37 @@
+[server]
+bind = "127.0.0.1"
+port = 6379
+databases = 16
+max_connections = 10000
+timeout = 300
+
+[memory]
+max_memory = "512mb"
+eviction_policy = "allkeys-lru"
+
+[persistence]
+directory = "./data"
+snapshot_enabled = true
+snapshot_interval = 900
+aof_enabled = true
+aof_fsync = "everysec"
+
+[security]
+protected_mode = true
+password_env = "KOVAN_PASSWORD"
+tls_enabled = false
+cert = ""
+key = ""
+
+[replication]
+primary = ""
+primary_port = 6379
+backlog_size = "16mb"
+
+[logging]
+log_level = "info"
+log_format = "text"
+
+[metrics]
+enabled = false
+port = 9121

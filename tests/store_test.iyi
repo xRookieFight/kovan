@@ -1,0 +1,8 @@
+module tests/store_test
+
+import src/store::{Store}
+
+db = Store.new
+raise "SET" unless db.execute(["SET", "x", "1"]) == "+OK\r\n"
+raise "INCR" unless db.execute(["INCR", "x"]) == ":2\r\n"
+raise "DEL" unless db.execute(["DEL", "x", "x"]) == ":1\r\n"

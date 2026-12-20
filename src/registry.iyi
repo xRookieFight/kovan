@@ -1,0 +1,37 @@
+module src/registry
+
+pub class Registry
+  getter rules = {} of String => Tuple(Int32, Int32)
+  getter writes = {} of String => Bool
+
+  def initialize
+    register("DBSIZE RANDOMKEY LASTSAVE TIME UNWATCH DISCARD MULTI EXEC QUIT ROLE SAVE BGSAVE BGREWRITEAOF", 1, 1)
+    register("PING INFO", 1, 2)
+    register("AUTH", 2, 3)
+    register("HELLO", 1, 7)
+    register("CLIENT COMMAND", 1, 0)
+    register("CONFIG PUBLISH REPLICAOF PSYNC", 3, 3)
+    register("GET STRLEN TYPE TTL PTTL HGETALL HLEN HKEYS HVALS LLEN SMEMBERS SCARD ZCARD KEYS ECHO SELECT", 2, 2)
+    register("SCAN WATCH SUBSCRIBE PSUBSCRIBE MGET EXISTS SUNION SINTER SDIFF", 2, 0)
+    register("UNSUBSCRIBE PUNSUBSCRIBE", 1, 0)
+    register("HGET HEXISTS LINDEX SISMEMBER ZRANK ZSCORE", 3, 3)
+    register("HMGET", 3, 0)
+    register("LRANGE", 4, 4)
+    register("ZRANGE ZREVRANGE", 4, 5)
+    register("FLUSHDB FLUSHALL", 1, 1, true)
+    register("GETDEL INCR DECR PERSIST SPOP", 2, 2, true)
+    register("DEL", 2, 0, true)
+    register("LPOP RPOP", 2, 3, true)
+    register("APPEND INCRBY DECRBY SETNX EXPIRE PEXPIRE EXPIREAT PEXPIREAT RENAME RENAMENX", 3, 3, true)
+    register("SET MSET HDEL LPUSH RPUSH SADD SREM ZREM", 3, 0, true)
+    register("SETEX HINCRBY LSET LREM ZINCRBY", 4, 4, true)
+    register("HSET ZADD", 4, 0, true)
+  end
+
+  private def register(names : String, minimum : Int32, maximum : Int32, write : Bool = false) : Nil
+    names.split(' ').each do |name|
+      @rules[name] = {minimum, maximum}
+      @writes[name] = true if write
+    end
+  end
+end

@@ -1,0 +1,347 @@
+module src/engine
+
+import src/config::{Config}
+import src/protocol::{Resp}
+import src/registry::{Registry}
+import src/store::{Store}
+import src/journal::{Journal}
+import std/crypto::{Subtle}
+import std/time::{Time}
+import std/text
+
+pub class Session
+  getter id : Int64
+  property db = 0
+  property auth : Bool
+  property quit = false
+  property name = ""
+  property multi = false
+  property failed = false
+  property changed = false
+  property queued = 0_i64
+  property queue = [] of Array(String)
+  getter watched = {} of String => Bool
+  getter channels = {} of String => Bool
+  getter patterns = {} of String => Bool
+  getter messages = Channel(String).new(128)
+
+  def initialize(@id : Int64, @auth : Bool)
+  end
+
+  def reset : Nil
+    @multi = false
+    @failed = false
+    @changed = false
+    @queued = 0_i64
+    @queue = [] of Array(String)
+    @watched.clear
+  end
+end
+
+pub class Engine
+  getter journal : Journal
+  getter clients = {} of Int64 => Session
+  getter config : Config
+  getter primary : String
+  getter primary_port : Int32
+  getter commands = 0_i64
+  getter sequence = 0_i64
+  property stopping = false
+  property snapshot_requested = false
+  property rewrite_requested = false
+  property upstream_id = "?"
+  property upstream_offset = -1_i64
+  @registry = Registry.new
+  @limit : Int64
+
+  def initialize(@config : Config)
+    @journal = Journal.new(@config)
+    @primary = @config["primary"]
+    @primary_port = @config.int("primary_port")
+    @limit = @config.bytes("max_memory")
+  end
+
+  def connect : Session
+    @sequence += 1
+    session = Session.new(@sequence, @config.password.empty?)
+    @clients[@sequence] = session
+    session
+  end
+
+  def disconnect(c : Session) : Nil
+    @clients.delete(c.id)
+    c.messages.close
+  end
+
+  def used : Int64
+    @journal.stores.sum { |db| db.used }
+  end
+
+  def metrics : String
+    "kovan_connected_clients #{@clients.size}\nkovan_commands_total #{@commands}\nkovan_memory_bytes #{used}\nkovan_evicted_keys_total #{@journal.stores.sum { |db| db.evicted }}\nkovan_replication_offset #{@journal.offset}\n"
+  end
+
+  def finish : Nil
+    rows = [] of String
+    @journal.stores.each_with_index do |db, index|
+      next if db.dirty.size == 0
+      db.dirty.each_key do |key|
+        watch = "#{index}:#{key}"
+        @clients.each_value { |client| client.changed = true if client.watched.has_key?(watch) }
+        item = db.data[key]?
+        args = [index.to_s, key]
+        args = args + item.dump if item
+        rows << Resp.pack(args)
+      end
+      db.dirty.clear
+    end
+    @journal.commit(rows.join("")) unless rows.empty?
+  end
+
+  def maintain : Nil
+    @journal.stores.each { |db| db.purge }
+    finish
+    if @snapshot_requested
+      @journal.save
+      @snapshot_requested = false
+    end
+    if @rewrite_requested
+      @journal.save(true)
+      @rewrite_requested = false
+    end
+    @journal.tick
+  end
+
+  def command(c : Session, a : Array(String)) : String
+    @commands += 1
+    cmd = a[0].upcase
+    a[0] = cmd
+    if !c.auth && !["AUTH", "QUIT", "HELLO"].includes?(cmd)
+      return "-NOAUTH Authentication required.\r\n"
+    end
+    rule = @registry.rules[cmd]?
+    unless rule
+      c.failed = true if c.multi
+      return Resp.error("unknown command")
+    end
+    if a.size < rule[0] || (rule[1] != 0 && a.size > rule[1])
+      c.failed = true if c.multi
+      return Resp.error("wrong number of arguments for '#{cmd.downcase}' command")
+    end
+    if c.channels.size + c.patterns.size > 0 && !["PING", "QUIT", "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE"].includes?(cmd)
+      return Resp.error("command not allowed while subscribed")
+    end
+    if !@primary.empty? && @registry.writes.has_key?(cmd)
+      c.failed = true if c.multi
+      return "-READONLY Replica is read only\r\n"
+    end
+    case cmd
+    when "MULTI"
+      return Resp.error("MULTI calls can not be nested") if c.multi
+      c.multi = true
+      return "+OK\r\n"
+    when "WATCH"
+      return Resp.error("WATCH inside MULTI is not allowed") if c.multi
+      a[1, a.size - 1].each do |key|
+        @journal.stores[c.db].get(key)
+        finish
+        c.watched["#{c.db}:#{key}"] = true
+      end
+      return "+OK\r\n"
+    when "DISCARD"
+      return Resp.error("DISCARD without MULTI") unless c.multi
+      c.reset
+      return "+OK\r\n"
+    when "EXEC"
+      return Resp.error("EXEC without MULTI") unless c.multi
+      if c.watched.size > 0
+        @journal.stores.each { |db| db.purge }
+        finish
+      end
+      failed = c.failed
+      changed = c.changed
+      queue = c.queue
+      c.reset
+      return "-EXECABORT Transaction discarded because of previous errors.\r\n" if failed
+      return "*-1\r\n" if changed
+      results = queue.map { |request| perform(c, request) }
+      finish
+      return Resp.array(results)
+    end
+    if c.multi
+      c.queued += a.sum { |arg| arg.bytesize.to_i64 }
+      if c.queue.size >= 4096 || c.queued > 33554432
+        c.failed = true
+        return Resp.error("transaction too large")
+      end
+      c.queue << a
+      return "+QUEUED\r\n"
+    end
+    result = perform(c, a)
+    finish
+    result
+  end
+
+  private def authenticate(c : Session, password : String, user : String) : String
+    if @config.password.empty?
+      return Resp.error("AUTH called without a configured password")
+    end
+    c.auth = user == "default" && Subtle.constant_time_compare(password, @config.password)
+    c.auth ? "+OK\r\n" : "-WRONGPASS invalid username or password\r\n"
+  end
+
+  private def perform(c : Session, a : Array(String)) : String
+    cmd = a[0]
+    ok = "+OK\r\n"
+    db = @journal.stores[c.db]
+    case cmd
+    when "PING"
+      return Resp.pack(["pong", a[1]? || ""]) if c.channels.size + c.patterns.size > 0
+      return a.size == 1 ? "+PONG\r\n" : Resp.bulk(a[1])
+    when "ECHO" then return Resp.bulk(a[1])
+    when "QUIT"
+      c.quit = true
+      return ok
+    when "AUTH" then return authenticate(c, a.last, a.size == 3 ? a[1] : "default")
+    when "HELLO"
+      return "-NOPROTO unsupported protocol version\r\n" unless (a[1]? || "2") == "2"
+      if a.size >= 5 && a[2].upcase == "AUTH"
+        reply = authenticate(c, a[4], a[3])
+        return reply unless c.auth
+      end
+      return "-NOAUTH Authentication required.\r\n" unless c.auth
+      return Resp.array([Resp.bulk("server"), Resp.bulk("kovan"), Resp.bulk("version"), Resp.bulk("1.0.0"), Resp.bulk("proto"), Resp.integer(2), Resp.bulk("id"), Resp.integer(c.id), Resp.bulk("mode"), Resp.bulk("standalone"), Resp.bulk("role"), Resp.bulk(@primary.empty? ? "master" : "slave")])
+    when "UNWATCH"
+      c.watched.clear
+      c.changed = false
+      return ok
+    when "SELECT"
+      index = a[1].to_i?
+      return Resp.error("DB index is out of range") unless index && index >= 0 && index < @journal.stores.size
+      c.db = index
+      return ok
+    when "FLUSHALL"
+      @journal.stores.each { |store| store.execute(["FLUSHDB"]) }
+      return ok
+    when "TIME"
+      now = Time.utc.to_unix_ms
+      return Resp.pack([(now // 1000).to_s, ((now % 1000) * 1000).to_s])
+    when "LASTSAVE" then return Resp.integer(@journal.last_save)
+    when "SAVE"
+      @journal.save
+      return ok
+    when "BGSAVE"
+      @snapshot_requested = true
+      return "+Background saving started\r\n"
+    when "BGREWRITEAOF"
+      return Resp.error("AOF is disabled") unless @config.enabled("aof_enabled")
+      @rewrite_requested = true
+      return "+Background append only file rewriting started\r\n"
+    when "INFO"
+      role = @primary.empty? ? "master" : "slave"
+      return Resp.bulk("# Server\r\nkovan_version:1.0.0\r\n# Clients\r\nconnected_clients:#{@clients.size}\r\n# Memory\r\nused_memory:#{used}\r\n# Stats\r\ntotal_commands_processed:#{@commands}\r\n# Replication\r\nrole:#{role}\r\nmaster_repl_offset:#{@journal.offset}\r\n")
+    when "CONFIG"
+      return Resp.error("only CONFIG GET is supported") unless a[1].upcase == "GET"
+      entries = [] of String
+      @config.values.each do |k, v|
+        if Store.matches?(a[2], k)
+          entries << k
+          entries << v
+        end
+      end
+      return Resp.pack(entries)
+    when "COMMAND"
+      return Resp.integer(@registry.rules.size) if a.size == 2 && a[1].upcase == "COUNT"
+      return Resp.pack(@registry.rules.keys.map { |s| s.downcase }) if a.size == 2 && a[1].upcase == "LIST"
+      entries = [] of String
+      @registry.rules.each do |name, rule|
+        arity = rule[0] == rule[1] ? rule[0] : -rule[0]
+        entries << Resp.array([Resp.bulk(name.downcase), Resp.integer(arity), Resp.pack([@registry.writes.has_key?(name) ? "write" : "readonly"]), Resp.integer(0), Resp.integer(0), Resp.integer(0)])
+      end
+      return Resp.array(entries)
+    when "CLIENT"
+      case (a[1]? || "").upcase
+      when "ID"      then return Resp.integer(c.id)
+      when "SETINFO" then return ok
+      when "GETNAME" then return c.name.empty? ? Resp.null : Resp.bulk(c.name)
+      when "SETNAME"
+        return Resp.error("missing name") unless a.size == 3
+        c.name = a[2]
+        return ok
+      end
+      return Resp.error("unsupported CLIENT subcommand")
+    when "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE"
+      return subscribe(c, a)
+    when "PUBLISH" then return publish(a[1], a[2])
+    when "ROLE"
+      return Resp.array([Resp.bulk("master"), Resp.integer(@journal.offset), "*0\r\n"]) if @primary.empty?
+      return Resp.array([Resp.bulk("slave"), Resp.bulk(@primary), Resp.integer(@primary_port), Resp.bulk(@upstream_offset < 0 ? "connect" : "connected"), Resp.integer(@upstream_offset)])
+    when "REPLICAOF"
+      if a[1].upcase == "NO" && a[2].upcase == "ONE"
+        @primary = ""
+      else
+        port = a[2].to_i?
+        return Resp.error("invalid primary") unless port && port > 0 && port <= 65535 && !a[1].empty?
+        @primary = a[1]
+        @primary_port = port
+      end
+      @upstream_id = "?"
+      @upstream_offset = -1_i64
+      return ok
+    when "PSYNC"
+      since = a[2].to_i64?
+      return Resp.error("invalid offset") unless since
+      return Resp.pack([@journal.id, @journal.offset.to_s, @journal.sync(a[1], since)])
+    end
+    if @registry.writes.has_key?(cmd)
+      return "-READONLY Replica is read only\r\n" unless @primary.empty?
+      if @config["eviction_policy"] == "noeviction" && !["DEL", "FLUSHDB", "EXPIRE", "PEXPIRE", "LPOP", "RPOP", "SREM", "ZREM", "HDEL"].includes?(cmd)
+        estimate = a.sum { |arg| arg.bytesize.to_i64 + 32 }
+        return "-OOM memory limit reached\r\n" if used + estimate + 96 > @limit
+      end
+    end
+    reply = db.execute(a)
+    if @config["eviction_policy"] == "allkeys-lru" && @registry.writes.has_key?(cmd)
+      while used > @limit
+        victim = @journal.stores.sorted_by { |store| store.used }.last
+        victim.evict
+      end
+    end
+    reply
+  end
+
+  private def subscribe(c : Session, a : Array(String)) : String
+    cmd = a[0]
+    subscriptions = cmd.starts_with?("P") ? c.patterns : c.channels
+    remove = cmd.includes?("UNSUBSCRIBE")
+    topics = a.size > 1 ? a[1, a.size - 1] : subscriptions.keys
+    return Resp.array([Resp.bulk(cmd.downcase), Resp.null, Resp.integer(c.channels.size + c.patterns.size)]) if topics.empty?
+    replies = [] of String
+    topics.each do |topic|
+      if remove
+        subscriptions.delete(topic)
+      else
+        subscriptions[topic] = true
+      end
+      replies << Resp.array([Resp.bulk(cmd.downcase), Resp.bulk(topic), Resp.integer(c.channels.size + c.patterns.size)])
+    end
+    replies.join("")
+  end
+
+  private def publish(topic : String, text : String) : String
+    count = 0
+    @clients.each_value do |client|
+      if client.channels.has_key?(topic) && client.messages.send_ready?
+        client.messages.send(Resp.pack(["message", topic, text]))
+        count += 1
+      end
+      client.patterns.each_key do |pattern|
+        if Store.matches?(pattern, topic) && client.messages.send_ready?
+          client.messages.send(Resp.pack(["pmessage", pattern, topic, text]))
+          count += 1
+        end
+      end
+    end
+    Resp.integer(count)
+  end
+end

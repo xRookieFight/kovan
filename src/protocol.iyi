@@ -1,0 +1,56 @@
+module src/protocol
+
+pub class Resp
+  def self.bulk(s : String) : String
+    "$#{s.bytesize}\r\n#{s}\r\n"
+  end
+
+  def self.null : String
+    "$-1\r\n"
+  end
+
+  def self.integer(n : Int32 | Int64) : String
+    ":#{n}\r\n"
+  end
+
+  def self.error(s : String) : String
+    "-ERR #{s}\r\n"
+  end
+
+  def self.array(parts : Array(String)) : String
+    "*#{parts.size}\r\n" + parts.join("")
+  end
+
+  def self.pack(args : Array(String)) : String
+    array(args.map { |arg| bulk(arg) })
+  end
+
+  # A complete frame returns its next byte offset. Nil needs more input.
+  def self.read(data : String, offset : Int32 = 0) : {Array(String), Int32} | Nil | Bool
+    return nil if offset >= data.bytesize
+    return false unless data[offset] == '*'
+    stop = data.byte_index("\r\n", offset)
+    return data.bytesize - offset > 12 ? false : nil unless stop
+    return false if stop - offset > 12
+    count = data[offset + 1, stop - offset - 1].to_i?
+    return false unless count && count > 0 && count <= 65536
+    pos = stop + 2
+    args = [] of String
+    count.times do
+      return nil if pos >= data.bytesize
+      return false unless data[pos] == '$'
+      last = data.byte_index("\r\n", pos)
+      return data.bytesize - pos > 12 ? false : nil unless last
+      return false if last - pos > 12
+      size = data[pos + 1, last - pos - 1].to_i?
+      return false unless size && size >= 0 && size <= 16777216
+      pos = last + 2
+      return false if pos - offset + size > 33554432
+      return nil if data.bytesize - pos < size + 2
+      return false unless data[pos + size, 2] == "\r\n"
+      args << data[pos, size]
+      pos += size + 2
+    end
+    {args, pos}
+  end
+end
