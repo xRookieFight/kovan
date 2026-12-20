@@ -1,0 +1,227 @@
+"""Exercise isolated Kovan processes and an optional disposable Redis reference."""
+
+import concurrent.futures
+import contextlib
+import os
+import pathlib
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BIN = os.environ.get("KOVAN_BIN", str(ROOT / ("kovan.exe" if os.name == "nt" else "kovan")))
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def frame(*args):
+    values = [v if isinstance(v, bytes) else str(v).encode() for v in args]
+    return b"*%d\r\n" % len(values) + b"".join(b"$%d\r\n" % len(v) + v + b"\r\n" for v in values)
+
+
+def read(stream):
+    line = stream.readline()
+    if not line.endswith(b"\r\n"):
+        raise EOFError(line)
+    kind, content = line[:1], line[1:-2]
+    if kind == b"+":
+        return content
+    if kind == b"-":
+        return line[:-2]
+    if kind == b":":
+        return int(content)
+    size = int(content)
+    if size == -1:
+        return None
+    if kind == b"*":
+        return [read(stream) for _ in range(size)]
+    if kind != b"$":
+        raise ValueError(line)
+    data = stream.read(size)
+    if stream.read(2) != b"\r\n":
+        raise EOFError("bad bulk terminator")
+    return data
+
+
+class Client:
+    def __init__(self, number, tls=None):
+        self.sock = socket.create_connection(("127.0.0.1", number), 5)
+        if tls:
+            self.sock = tls.wrap_socket(self.sock, server_hostname="localhost")
+        self.stream = self.sock.makefile("rb")
+
+    def call(self, *args):
+        self.sock.sendall(frame(*args))
+        return read(self.stream)
+
+    def close(self):
+        self.stream.close()
+        self.sock.close()
+
+
+@contextlib.contextmanager
+def server(directory, *opts, password=""):
+    number = port()
+    env = {**os.environ, "KOVAN_PASSWORD": password}
+    proc = subprocess.Popen([BIN, "--port", str(number), "--directory", str(directory), *opts], env=env)
+    try:
+        for _ in range(200):
+            if proc.poll() is not None:
+                raise RuntimeError("server exited")
+            try:
+                socket.create_connection(("127.0.0.1", number), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.025)
+        else:
+            raise TimeoutError("server startup")
+        yield number, proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                code = proc.wait(8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            if os.name != "nt" and code:
+                raise RuntimeError(f"shutdown returned {code}")
+
+
+class Kovan(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+
+    def client(self, number, tls=None):
+        c = Client(number, tls)
+        self.addCleanup(c.close)
+        return c
+
+    def test_protocol(self):
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            value = b"\x00\r\n\xff" * 6000
+            data = frame("set", b"", value) + frame("GET", b"") + frame("ping")
+            for start in range(0, len(data), 37):
+                c.sock.sendall(data[start:start + 37])
+            self.assertEqual([read(c.stream) for _ in range(3)], [b"OK", value, b"PONG"])
+            c.sock.sendall(b"*1\r\n$-5\r\n")
+            self.assertTrue(read(c.stream).startswith(b"-ERR"))
+            self.assertEqual(self.client(number).call("PING"), b"PONG")
+
+    def test_types(self):
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            for request, expected in [
+                ("set k 2 nx", b"OK"), ("set k 9 nx", None), ("incrby k 3", 5),
+                ("get k", b"5"), ("hset h a 1 b 2", 2), ("hincrby h a 9", 10),
+                ("hmget h a b c", [b"10", b"2", None]), ("lpush q a b", 2),
+                ("rpush q c", 3), ("lrange q 0 -1", [b"b", b"a", b"c"]),
+                ("lrem q -1 a", 1), ("rpop q", b"c"), ("sadd s a a b", 2),
+                ("sadd t b", 1), ("sinter s t", [b"b"]), ("sdiff s t", [b"a"]),
+                ("zadd z 2 b 1 a", 2), ("zrange z 0 -1 withscores", [b"a", b"1", b"b", b"2"]),
+                ("zincrby z 2 a", b"3"), ("zrank z b", 0), ("select 1", b"OK"),
+                ("dbsize", 0), ("select 0", b"OK"), ("pexpire k 20", 1),
+            ]:
+                self.assertEqual(c.call(*request.split()), expected, request)
+            time.sleep(0.04)
+            self.assertEqual(c.call("ttl", "k"), -2)
+            self.assertTrue(c.call("get", "h").startswith(b"-WRONGTYPE"))
+
+    def test_concurrency(self):
+        with server(self.root, "--aof-enabled", "false") as (number, _):
+            c = self.client(number)
+            c.call("WATCH", "counter")
+            def worker(_):
+                client = Client(number)
+                try:
+                    client.sock.sendall(frame("INCR", "counter") * 100)
+                    return [read(client.stream) for _ in range(100)]
+                finally:
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(12) as pool:
+                result = sorted(x for row in pool.map(worker, range(12)) for x in row)
+            self.assertEqual(result, list(range(1, 1201)))
+            self.assertEqual(c.call("MULTI"), b"OK")
+            self.assertEqual(c.call("GET", "counter"), b"QUEUED")
+            self.assertIsNone(c.call("EXEC"))
+            c.call("MULTI")
+            c.call("INCR", "counter")
+            c.call("GET", "counter")
+            self.assertEqual(c.call("EXEC"), [1201, b"1201"])
+
+    def test_pubsub(self):
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("psubscribe", "log:*"), [b"psubscribe", b"log:*", 1])
+            self.assertEqual(self.client(number).call("publish", "log:1", "value"), 1)
+            self.assertEqual(read(c.stream), [b"pmessage", b"log:*", b"log:1", b"value"])
+
+    def test_recovery(self):
+        with server(self.root, "--aof-fsync", "always") as (number, proc):
+            c = self.client(number)
+            c.call("HSET", "h", "k", "first")
+            self.assertEqual(c.call("save"), b"OK")
+            c.call("HSET", "h", "k", "second")
+            proc.kill()
+            proc.wait()
+        with server(self.root) as (number, _):
+            self.assertEqual(self.client(number).call("hget", "h", "k"), b"second")
+        with server(self.root, "--aof-enabled", "false") as (number, _):
+            self.assertEqual(self.client(number).call("hget", "h", "k"), b"first" if os.name == "nt" else b"second")
+        with (self.root / "append.kvn").open("ab") as f:
+            f.write(b"KV1 10")
+        check = subprocess.run([BIN, "check-aof", "--directory", str(self.root)], capture_output=True)
+        self.assertNotEqual(check.returncode, 0)
+
+    def test_replication(self):
+        with server(self.root / "one") as (primary, _):
+            source = self.client(primary)
+            source.call("set", "key", "base")
+            with server(self.root / "two", "--primary", "127.0.0.1", "--primary-port", str(primary)) as (number, _):
+                replica = self.client(number)
+                self.assertTrue(replica.call("set", "key", 0).startswith(b"-READONLY"))
+                for value in [b"base", b"next"]:
+                    source.call("set", "key", value)
+                    for _ in range(60):
+                        if replica.call("get", "key") == value:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(replica.call("get", "key"), value)
+
+    def test_tls(self):
+        cert = str(self.root / "cert.pem")
+        key = str(self.root / "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+        with server(self.root, "--tls-enabled", "true", "--cert", cert, "--key", key, password="example") as (number, _):
+            c = self.client(number, ssl.create_default_context(cafile=cert))
+            self.assertTrue(c.call("get", "key").startswith(b"-NOAUTH"))
+            self.assertEqual(c.call("AUTH", "example"), b"OK")
+            self.assertEqual(c.call("PING"), b"PONG")
+
+    @unittest.skipUnless(os.getenv("REFERENCE_PORT"), "requires disposable Redis")
+    def test_redis(self):
+        with server(self.root) as (number, _):
+            local = self.client(number)
+            reference = self.client(int(os.environ["REFERENCE_PORT"]))
+            for line in ["PING", "SET k 1", "APPEND k 2", "GET k", "INCR k", "MGET k missing",
+                         "HSET h x 1", "HINCRBY h x 2", "LPUSH q x y z", "LRANGE q 0 -1",
+                         "SADD s a b a", "SCARD s", "ZADD z 3 a 1 b", "ZRANGE z 0 -1 WITHSCORES",
+                         "MULTI", "DEL k h q s z", "EXEC"]:
+                self.assertEqual(local.call(*line.split()), reference.call(*line.split()), line)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

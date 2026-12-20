@@ -72,10 +72,7 @@ pub class Server
           else
             session = @engine.connect
             @sockets[session.id] = socket
-            g.spawn do
-              serve(socket, session)
-              0
-            end
+            start_session(g, socket, session)
           end
         elsif !@engine.stopping
           sleep(10)
@@ -84,6 +81,13 @@ pub class Server
     end
     @engine.journal.tick(true)
     log("Kovan stopped")
+  end
+
+  private def start_session(g : IyiGroup, socket : IyiSocket, session : Session) : Nil
+    g.spawn do
+      serve(socket, session)
+      0
+    end
   end
 
   private def serve(socket : IyiSocket, c : Session) : Nil
@@ -190,7 +194,8 @@ pub class Server
       part = io.read(65536)
       return unless part.is_a?(String) && !part.empty?
       data += part
-      frame = Resp.read(data)
+      return if data.bytesize > @config.bytes("max_memory") * 2 + 1048576
+      frame = Resp.read(data, internal: true)
       next if frame.nil?
       return unless frame.is_a?(Tuple)
       return unless @engine.primary == host && @engine.primary_port == port

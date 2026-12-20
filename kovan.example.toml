@@ -24,6 +24,7 @@ cert = ""
 key = ""
 
 [replication]
+allow_replicaof = false
 primary = ""
 primary_port = 6379
 backlog_size = "16mb"

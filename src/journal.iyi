@@ -56,7 +56,7 @@ pub class Journal
   def restore(batch : String) : Nil
     pos = 0
     while pos < batch.bytesize
-      frame = Resp.read(batch, pos)
+      frame = Resp.read(batch, pos, internal: true)
       raise "invalid storage frame" unless frame.is_a?(Tuple)
       row, pos = frame
       if row[0] == "RESET"

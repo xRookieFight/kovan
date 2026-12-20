@@ -1,0 +1,14 @@
+module tests/protocol_test
+
+import src/protocol::{Resp}
+
+input = ["SET", "x", "\0\r\n"]
+encoded = Resp.pack(input)
+encoded.bytesize.times do |i|
+  raise "premature frame" unless Resp.read(encoded[0, i]).nil?
+end
+frame = Resp.read(encoded + encoded)
+raise "frame" unless frame.is_a?(Tuple) && frame[0] == input && frame[1] == encoded.bytesize
+["*0\r\n", "*1\r\n$-2\r\n", "*1\r\n$2\r\nabxx", "*99999999\r\n"].each do |bad|
+  raise "invalid frame accepted" unless Resp.read(bad) == false
+end

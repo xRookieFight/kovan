@@ -15,7 +15,7 @@ pub class Config
     while i < argv.size
       opt = argv[i]
       if opt == "--"
-        @args = argv[i + 1, argv.size - i - 1]
+        @args = @args + argv[i + 1, argv.size - i - 1]
         break
       elsif opt.starts_with?("--") && opt != "--version" && opt != "--help"
         i += 1
@@ -38,7 +38,7 @@ pub class Config
       "aof_enabled" => "true", "aof_fsync" => "everysec",
       "password_env" => "KOVAN_PASSWORD", "protected_mode" => "true",
       "tls_enabled" => "false", "cert" => "", "key" => "",
-      "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
+      "allow_replicaof" => "false", "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
       "metrics_enabled" => "false", "metrics_port" => "9121",
       "log_level" => "info", "log_format" => "text",
     }
@@ -98,7 +98,7 @@ pub class Config
       raise "invalid #{key}" unless int(key) > 0 && int(key) <= 1000000
     end
     raise "too many databases" if int("databases") > 1024
-    ["snapshot_enabled", "aof_enabled", "protected_mode", "metrics_enabled", "tls_enabled"].each do |key|
+    ["snapshot_enabled", "aof_enabled", "protected_mode", "metrics_enabled", "tls_enabled", "allow_replicaof"].each do |key|
       raise "invalid #{key}" unless ["true", "false"].includes?(@values[key])
     end
     bytes("max_memory")
@@ -106,6 +106,8 @@ pub class Config
     raise "invalid persistence directory" if @values["directory"].empty?
     raise "invalid fsync policy" unless ["always", "everysec", "no"].includes?(@values["aof_fsync"])
     raise "invalid eviction policy" unless ["allkeys-lru", "noeviction"].includes?(@values["eviction_policy"])
+    raise "invalid logging format" unless ["text", "json"].includes?(@values["log_format"])
+    raise "invalid log level" unless ["silent", "info"].includes?(@values["log_level"])
     if enabled("protected_mode") && @password.empty? && !["127.0.0.1", "::1", "localhost"].includes?(@values["bind"])
       raise "set a password before binding to a public interface"
     end

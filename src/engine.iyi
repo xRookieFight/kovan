@@ -114,6 +114,7 @@ pub class Engine
 
   def command(c : Session, a : Array(String)) : String
     @commands += 1
+    return Resp.error("command name too long") if a[0].bytesize > 64
     cmd = a[0].upcase
     a[0] = cmd
     if !c.auth && !["AUTH", "QUIT", "HELLO"].includes?(cmd)
@@ -169,6 +170,10 @@ pub class Engine
       return Resp.array(results)
     end
     if c.multi
+      if ["AUTH", "HELLO", "REPLICAOF", "QUIT", "SUBSCRIBE", "PSUBSCRIBE"].includes?(cmd)
+        c.failed = true
+        return Resp.error("command not allowed in MULTI")
+      end
       c.queued += a.sum { |arg| arg.bytesize.to_i64 }
       if c.queue.size >= 4096 || c.queued > 33554432
         c.failed = true
@@ -277,6 +282,7 @@ pub class Engine
       return Resp.array([Resp.bulk("master"), Resp.integer(@journal.offset), "*0\r\n"]) if @primary.empty?
       return Resp.array([Resp.bulk("slave"), Resp.bulk(@primary), Resp.integer(@primary_port), Resp.bulk(@upstream_offset < 0 ? "connect" : "connected"), Resp.integer(@upstream_offset)])
     when "REPLICAOF"
+      return "-NOPERM runtime replication changes are disabled\r\n" unless @config.enabled("allow_replicaof")
       if a[1].upcase == "NO" && a[2].upcase == "ONE"
         @primary = ""
       else
