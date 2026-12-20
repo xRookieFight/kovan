@@ -1,0 +1,7 @@
+*
+!src/
+!src/**
+!iyi.mod
+!scripts/
+scripts/*
+!scripts/bootstrap.sh

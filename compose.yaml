@@ -1,0 +1,18 @@
+services:
+  kovan:
+    build: .
+    image: kovan:local
+    restart: unless-stopped
+    environment:
+      KOVAN_PASSWORD: ${KOVAN_PASSWORD:?Set KOVAN_PASSWORD before starting Kovan}
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - kovan-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+volumes:
+  kovan-data:
