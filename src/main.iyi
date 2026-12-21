@@ -8,12 +8,46 @@ import std/socket::{IyiSocket}
 import std/time::{Time}
 import std/tls::{TlsClient}
 
+def read_reply(io : IyiSocket | TlsClient) : String
+  data = ""
+  pos = 0
+  pending = 1_i64
+  while pending > 0
+    stop = data.byte_index("\r\n", pos)
+    unless stop
+      chunk = io.read.or_panic
+      raise "unexpected EOF" if chunk.empty?
+      data += chunk
+      next
+    end
+    kind = data[pos]
+    pending -= 1
+    if kind == '*' || kind == '$'
+      size = data[pos + 1, stop - pos - 1].to_i?
+      raise "invalid reply" unless size && size >= -1
+      if kind == '*' && size > 0
+        pending += size
+      elsif kind == '$' && size >= 0
+        stop += size + 2
+        while data.bytesize < stop + 2
+          chunk = io.read.or_panic
+          raise "unexpected EOF" if chunk.empty?
+          data += chunk
+        end
+        raise "invalid bulk reply" unless data[stop, 2] == "\r\n"
+      end
+    end
+    pos = stop + 2
+  end
+  data[0, pos]
+end
+
 def client(io : IyiSocket | TlsClient, config : Config, mode : String) : Nil
   defer io.close
   io.read_timeout_ms = 3000
   unless config.password.empty?
     io.write(Resp.pack(["AUTH", config.password]))
-    raise "authentication failed" unless io.read == "+OK\r\n"
+    raise "authentication failed" unless read_reply(io) == "+OK\r\n"
   end
   if mode == "benchmark"
     batch = Resp.pack(["PING"]) * 100
@@ -34,7 +68,7 @@ def client(io : IyiSocket | TlsClient, config : Config, mode : String) : Nil
     args.shift
     args = ["PING"] if args.empty? || mode == "ping"
     io.write(Resp.pack(args))
-    reply = io.read.or_panic
+    reply = read_reply(io)
     raise "ping failed" if mode == "ping" && reply != "+PONG\r\n"
     print reply
     exit(1) if reply.starts_with?("-")

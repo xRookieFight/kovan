@@ -107,6 +107,64 @@ class Kovan(unittest.TestCase):
         self.addCleanup(c.close)
         return c
 
+    def test_config(self):
+        path = self.root / "settings.toml"
+        path.write_text('[server]\nport = 0\n')
+        command = [BIN, "check-config", "--config", str(path)]
+        env = {**os.environ, "KOVAN_PORT": "6381", "KOVAN_PASSWORD": ""}
+        self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+        env["KOVAN_PORT"] = "0"
+        self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+        command += ["--port", "6382"]
+        self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+        for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"]]:
+            self.assertNotEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0)
+        path.write_text("[server")
+        self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+
+    def test_limits_and_databases(self):
+        with server(self.root, "--max-memory", "4kb", "--backlog-size", "1kb") as (number, _):
+            c = self.client(number)
+            c.call("SET", "short", "value", "PX", 50)
+            self.assertEqual(c.call("SELECT", 1), b"OK")
+            self.assertIsNone(c.call("GET", "short"))
+            self.assertEqual(c.call("SELECT", 0), b"OK")
+            time.sleep(.15)
+            self.assertEqual(c.call("PTTL", "short"), -2)
+            identity, offset, _ = c.call("PSYNC", "?", -1)
+            for i in range(40):
+                self.assertEqual(c.call("SET", i, b"x" * 512), b"OK")
+            self.assertLess(c.call("DBSIZE"), 10)
+            self.assertEqual(c.call("GET", 39), b"x" * 512)
+            _, latest, snapshot = c.call("PSYNC", identity, offset)
+            self.assertIn(b"x" * 512, snapshot)
+            self.assertEqual(c.call("PSYNC", identity, latest)[2], b"")
+            c.call("SET", "delta", "next")
+            self.assertIn(b"next", c.call("PSYNC", identity, latest)[2])
+        with server(self.root / "limited", "--max-memory", "1kb", "--eviction-policy", "noeviction") as (number, _):
+            c = self.client(number)
+            self.assertTrue(c.call("SET", "big", b"x" * 2048).startswith(b"-OOM"))
+            self.assertIsNone(c.call("GET", "big"))
+
+    def test_cli_and_metrics(self):
+        metrics = port()
+        with server(self.root, "--metrics-enabled", "true", "--metrics-port", str(metrics),
+                    "--log-format", "json", password="local-test") as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("AUTH", "local-test"), b"OK")
+            value = b"x\x00\r\n" * 32768
+            self.assertEqual(c.call("SET", "large", value), b"OK")
+            result = subprocess.check_output(
+                [BIN, "cli", "--port", str(number), "--", "MGET", "missing", "large"],
+                env={**os.environ, "KOVAN_PASSWORD": "local-test"}, timeout=10)
+            self.assertEqual(result, b"*2\r\n$-1\r\n$131072\r\n" + value + b"\r\n")
+            with socket.create_connection(("127.0.0.1", metrics), 3) as sock:
+                sock.sendall(b"GET /metrics HTTP/1.0\r\n\r\n")
+                with sock.makefile("rb") as stream:
+                    body = stream.read()
+                self.assertIn(b"HTTP/1.1 200 OK", body)
+                self.assertIn(b"kovan_commands_total ", body)
+
     def test_protocol(self):
         with server(self.root) as (number, _):
             c = self.client(number)
@@ -115,6 +173,10 @@ class Kovan(unittest.TestCase):
             for start in range(0, len(data), 37):
                 c.sock.sendall(data[start:start + 37])
             self.assertEqual([read(c.stream) for _ in range(3)], [b"OK", value, b"PONG"])
+            for invalid in (b"*65537\r\n", b"*1\r\n$16777217\r\n", b"*1\r\n$2147483648\r\n"):
+                malformed = self.client(number)
+                malformed.sock.sendall(invalid)
+                self.assertTrue(read(malformed.stream).startswith(b"-ERR"))
             c.sock.sendall(b"*1\r\n$-5\r\n")
             self.assertTrue(read(c.stream).startswith(b"-ERR"))
             self.assertEqual(self.client(number).call("PING"), b"PONG")
@@ -184,14 +246,36 @@ class Kovan(unittest.TestCase):
         check = subprocess.run([BIN, "check-aof", "--directory", str(self.root)], capture_output=True)
         self.assertNotEqual(check.returncode, 0)
 
+    def test_storage_checks(self):
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("SET", "probe", "unique-marker"), b"OK")
+            self.assertEqual(c.call("SAVE"), b"OK")
+        for filename, command in [("dump.kvn", "check-snapshot"), ("append.kvn", "check-aof")]:
+            file = self.root / filename
+            check = [BIN, command, "--directory", str(self.root)]
+            subprocess.run(check, check=True, capture_output=True)
+            original = file.read_bytes()
+            self.assertIn(b"unique-marker", original)
+            file.write_bytes(original.replace(b"unique-marker", b"unique-broken"))
+            self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
+        blocked = self.root / "unwritable"
+        blocked.write_bytes(b"preserve")
+        result = subprocess.run([BIN, "--directory", str(blocked), "--port", str(port())],
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(blocked.read_bytes(), b"preserve")
+
     def test_replication(self):
-        with server(self.root / "one") as (primary, _):
+        with server(self.root / "one", "--backlog-size", "1kb") as (primary, _):
             source = self.client(primary)
             source.call("set", "key", "base")
             with server(self.root / "two", "--primary", "127.0.0.1", "--primary-port", str(primary)) as (number, _):
                 replica = self.client(number)
                 self.assertTrue(replica.call("set", "key", 0).startswith(b"-READONLY"))
-                for value in [b"base", b"next"]:
+                for value in [b"base", b"next", b"after reconnect"]:
+                    if value == b"after reconnect":
+                        source.call("set", "padding", b"x" * 4096)
                     source.call("set", "key", value)
                     for _ in range(60):
                         if replica.call("get", "key") == value:

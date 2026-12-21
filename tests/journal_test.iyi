@@ -2,8 +2,27 @@ module tests/journal_test
 
 import src/journal::{Journal}
 import src/config::{Config}
+import src/protocol::{Resp}
+import std/file::{File}
+import std/dir::{Dir}
+import std/random::{Random}
 
 journal = Journal.new(Config.new(["--config", "kovan.example.toml"]))
 journal.stores[0].execute(["SET", "a", "abc"])
 journal.restore(journal.image)
 raise "restore" unless journal.stores[0].execute(["GET", "a"]) == "$3\r\nabc\r\n"
+
+directory = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
+config = Config.new(["--directory", directory, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", "always"])
+log = Journal.new(config)
+log.open
+log.commit(Resp.pack(["0", "k", "string", "0", "v1"]))
+log.save(true)
+log.commit(Resp.pack(["0", "k", "string", "0", "v2"]))
+log.commit(Resp.pack(["0", "gone"]))
+log.close
+replay = Journal.new(config)
+replay.verify(directory + "/append.kvn")
+raise "append after rewrite" unless replay.stores[0].execute(["GET", "k"]) == "$2\r\nv2\r\n"
+File.delete(directory + "/append.kvn")
+Dir.delete(directory)

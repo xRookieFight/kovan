@@ -28,4 +28,4 @@ Run kovan check-snapshot --directory PATH and kovan check-aof --directory PATH o
 
 Set primary and primary_port on a second Kovan instance with its own storage. Use the same password on both servers. Check ROLE and read back a recent write on the replica. Synchronization is asynchronous. The default backlog is 16 MiB. A gap beyond the backlog requires a full transfer. There is no automatic failover. Keep allow_replicaof disabled unless runtime reconfiguration is necessary.
 
-See the [command reference](commands.md) and [test guide](testing.md).
+See the [command reference](commands.md), [deployment notes](deployment.md) and [test guide](testing.md).

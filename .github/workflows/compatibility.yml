@@ -15,7 +15,7 @@ jobs:
         image: redis:7.4-alpine
         ports: ['16379:6379']
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: |
           bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
           "$RUNNER_TEMP/iyi/bin/iyi" build src/main.iyi -o kovan

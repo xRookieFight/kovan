@@ -20,6 +20,8 @@ Send an array of bulk strings. The server accepts pipelined and fragmented reque
 
 SET accepts NX or XX for conditional updates. Use EX for seconds and PX for milliseconds. TTL returns negative two for absent keys and negative one for keys without a deadline. SCAN accepts MATCH and COUNT. Patterns support * and ?. Avoid KEYS on large databases.
 
-Use ZRANGE with rank indexes and optional WITHSCORES. SPOP takes one key. HELLO, CLIENT and COMMAND implement a subset of Redis discovery. CONFIG GET exposes Kovan option names. Background save commands can block request processing. PSYNC is specific to Kovan.
+Each subscriber has a queue of 128 messages. When the queue fills, new publications for that subscriber are dropped and excluded from the PUBLISH count. Use a durable queue if delivery must be guaranteed.
+
+Use ZRANGE with rank indexes and optional WITHSCORES. SPOP takes one key. HELLO, CLIENT and COMMAND implement a subset of Redis discovery. CONFIG GET exposes Kovan option names and accepts the Redis aliases save and appendonly. Background save commands can block request processing. PSYNC is specific to Kovan.
 
 [Operations guide](index.md)

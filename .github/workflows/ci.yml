@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - if: runner.os != 'Windows'
         run: |
           bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
@@ -32,7 +32,23 @@ jobs:
         if: runner.os == 'Windows'
       - shell: bash
         run: ./kovan check-config --config kovan.example.toml
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = 'kovan-windows-amd64.exe'
+          Copy-Item kovan.exe $name
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash
+          "$hash  $name" | Set-Content SHA256SUMS -Encoding ascii
+          $server = Start-Process python -ArgumentList '-m http.server 18763 --bind 127.0.0.1' -PassThru
+          try {
+            $env:KOVAN_RELEASE_URL = 'http://127.0.0.1:18763'
+            curl.exe -fsS --retry 5 --retry-connrefused "$env:KOVAN_RELEASE_URL/SHA256SUMS"
+            ./scripts/install.ps1 -Destination "$env:RUNNER_TEMP/bin"
+            & "$env:RUNNER_TEMP/bin/kovan.exe" --version
+          } finally {
+            Stop-Process -Id $server.Id
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: binary-${{ matrix.os }}
           path: |
@@ -43,7 +59,7 @@ jobs:
     name: Linux ARM64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
@@ -51,7 +67,24 @@ jobs:
           "$RUNNER_TEMP/iyi/bin/iyi" build --release --cross-compile --target aarch64-linux-gnu src/main.iyi -o kovan
           aarch64-linux-gnu-gcc -rdynamic kovan.o -o kovan
           qemu-aarch64 -L /usr/aarch64-linux-gnu ./kovan check-config --config kovan.example.toml
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: binary-linux-arm64
           path: kovan
+  packages:
+    needs: [native, arm]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: packages
+          pattern: binary-*
+      - run: |
+          bash scripts/package.sh packages
+          KOVAN_RELEASE_URL="file://$PWD/dist" bash scripts/install.sh "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/kovan" --version
+          printf x >> dist/kovan-linux-amd64
+          if KOVAN_RELEASE_URL="file://$PWD/dist" bash scripts/install.sh "$RUNNER_TEMP/bin"; then
+            exit 1
+          fi

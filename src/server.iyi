@@ -31,6 +31,7 @@ pub class Server
 
   def run : Nil
     @engine.journal.open
+    defer @engine.journal.close
     listener = IyiSocket.listen(@config["bind"], @config.int("port"))
     metrics = @config.enabled("metrics_enabled") ? IyiSocket.listen("127.0.0.1", @config.int("metrics_port")) : nil
     log("Kovan ready on port #{listener.local_port}")
@@ -125,30 +126,55 @@ pub class Server
 
   private def read_requests(io : IyiSocket | TlsServer, c : Session) : Nil
     data = ""
+    queued = false
     until @engine.stopping || c.quit
       part = io.read(16384)
       break unless part.is_a?(String) && !part.empty?
-      data += part
+      data = data.empty? ? part : data + part
       pos = 0
-      output = [] of String
+      first = ""
+      batch = nil
+      bytes = 0
       while pos < data.bytesize
         frame = Resp.read(data, pos)
         break if frame.nil?
         if frame.is_a?(Bool)
-          output << Resp.error("Protocol error")
+          reply = Resp.error("Protocol error")
           c.quit = true
-          break
+          pos = data.bytesize
+        else
+          args, pos = frame
+          reply = @engine.command(c, args)
+          queued = true if c.channels.size > 0 || c.patterns.size > 0
         end
-        args, pos = frame
-        output << @engine.command(c, args)
+        if first.empty?
+          first = reply
+        else
+          batch ||= [first]
+          batch << reply
+        end
+        bytes += reply.bytesize
+        if pos == data.bytesize || c.quit || bytes >= 65536
+          return unless respond(io, c, queued, batch ? batch.join("") : first)
+          first = ""
+          batch = nil
+          bytes = 0
+        end
         break if c.quit
-        if output.size == 64
-          c.messages.send(output.join(""))
-          output = [] of String
-        end
       end
-      c.messages.send(output.join("")) unless output.empty?
-      data = data[pos, data.bytesize - pos]
+      unless first.empty?
+        return unless respond(io, c, queued, batch ? batch.join("") : first)
+      end
+      data = pos == data.bytesize ? "" : data[pos, data.bytesize - pos]
+    end
+  end
+
+  # After a subscription, push messages and replies share one ordered writer.
+  private def respond(io : IyiSocket | TlsServer, c : Session, queued : Bool, output : String) : Bool
+    if queued
+      c.messages.send(output).nil?
+    else
+      io.write(output).is_a?(Int32)
     end
   end
 
