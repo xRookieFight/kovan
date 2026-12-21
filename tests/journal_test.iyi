@@ -1,6 +1,7 @@
 module tests/journal_test
 
 import src/journal::{Journal}
+import src/store::{Entry}
 import src/config::{Config}
 import src/protocol::{Resp}
 import std/file::{File}
@@ -12,6 +13,20 @@ journal = Journal.new(Config.new(["--config", "kovan.example.toml"]))
 journal.stores[0].execute(["SET", "a", "abc"])
 journal.restore(journal.image)
 raise "restore" unless journal.stores[0].execute(["GET", "a"]) == "$3\r\nabc\r\n"
+journal.stores[1].execute(["SET", "ttl", "v", "EX", "100"])
+journal.stores[1].execute(["HSET", "h", "f", "v"])
+journal.stores[1].execute(["PEXPIRE", "h", "100000"])
+journal.stores[1].execute(["ZADD", "z", "1.5", "m"])
+journal.stores[1].execute(["SADD", "s", "m"])
+old = Entry.new("string", "x")
+old.expires = 1_i64
+journal.stores[1].put("old", old)
+journal.restore(journal.image)
+restored = journal.stores[1]
+raise "restore ttl" unless restored.execute(["TTL", "ttl"]) == ":100\r\n" && restored.execute(["TTL", "h"]) == ":100\r\n"
+raise "restore types" unless restored.execute(["ZSCORE", "z", "m"]) == "$3\r\n1.5\r\n" && restored.execute(["SISMEMBER", "s", "m"]) == ":1\r\n"
+restored.purge
+raise "restore expired" unless restored.execute(["DBSIZE"]) == ":4\r\n" && restored.used == restored.data.sum { |key, item| item.measure(key) }
 
 directory = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
 config = Config.new(["--directory", directory, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", "always"])
@@ -85,6 +100,69 @@ raise "legacy append old" unless again.stores[0].execute(["GET", "old"]) == "$4\
 raise "legacy append new" unless again.stores[0].execute(["GET", "new"]) == "$5\r\nvalue\r\n"
 File.delete(folder + "/append.kvn")
 Dir.delete(folder)
+
+# A crash or a full disk can stop the log inside its last record.
+["KV1 4", "KV1 40 0000", legacy(Resp.pack(["0", "lost", "string", "0", "v"]))[0, 30]].each do |tail|
+  folder = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
+  settings = Config.new(["--directory", folder, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", "always"])
+  writer = Journal.new(settings)
+  writer.open
+  writer.commit_string(0, "kept", "v")
+  writer.close
+  whole = File.size(folder + "/append.kvn")
+  File.open(folder + "/append.kvn", "a") { |file| file.write(tail) }
+  stale = [folder + "/dump.kvn." + Random::Secure.hex(8), folder + "/append.kvn." + Random::Secure.hex(8)]
+  stale.each { |path| File.write(path, "partial") }
+  File.write(folder + "/dump.kvn.keep", "mine")
+  reopened = Journal.new(settings)
+  reopened.open
+  raise "torn tail data #{tail}" unless reopened.stores[0].execute(["GET", "kept"]) == "$1\r\nv\r\n" && reopened.stores[0].execute(["GET", "lost"]) == "$-1\r\n"
+  raise "torn tail cut #{tail}" unless reopened.repaired == tail.bytesize && File.size(folder + "/append.kvn") == whole
+  raise "stale temporary files" if stale.any? { |path| File.exists?(path) }
+  raise "foreign file swept" unless File.read(folder + "/dump.kvn.keep") == "mine"
+  reopened.commit_string(0, "next", "w")
+  reopened.close
+  replayed = Journal.new(settings)
+  replayed.verify(folder + "/append.kvn")
+  raise "append after torn tail #{tail}" unless replayed.stores[0].execute(["MGET", "kept", "next"]) == "*2\r\n$1\r\nv\r\n$1\r\nw\r\n"
+  File.delete(folder + "/append.kvn")
+  File.delete(folder + "/dump.kvn.keep")
+  Dir.delete(folder)
+end
+
+# A write the device refuses leaves the log alone until a rewrite replaces it.
+if File.exists?("/dev/full")
+  folder = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
+  settings = Config.new(["--directory", folder, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", "always"])
+  full = Journal.new(settings)
+  full.open
+  full.stores[0].execute(["SET", "a", "1"])
+  full.commit_string(0, "a", "1")
+  full.close
+  File.rename(folder + "/append.kvn", folder + "/kept.kvn")
+  File.symlink("/dev/full", folder + "/append.kvn")
+  full.stores[0].execute(["SET", "b", "2"])
+  outcomes = [] of Bool
+  group do |g|
+    outcomes << g.spawn(unit: :same) { full.commit_string(0, "b", "2"); 0 }.value.is_a?(Panicked)
+    outcomes << g.spawn(unit: :same) { full.commit(Resp.pack(["0", "c", "string", "0", "3"])); 0 }.value.is_a?(Panicked)
+    0
+  end
+  raise "refused writes #{outcomes}" unless outcomes == [true, true]
+  full.flush
+  full.tick(true)
+  full.close
+  full.save(true)
+  raise "rewrite replaces the device" if File.symlink?(folder + "/append.kvn")
+  full.commit_string(0, "d", "4")
+  full.close
+  healed = Journal.new(settings)
+  healed.verify(folder + "/append.kvn")
+  raise "healed log" unless healed.stores[0].execute(["MGET", "a", "b", "d"]) == "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n4\r\n"
+  File.delete(folder + "/append.kvn")
+  File.delete(folder + "/kept.kvn")
+  Dir.delete(folder)
+end
 
 primary = Journal.new(Config.new(["--config", "kovan.example.toml", "--aof-enabled", "false"]))
 primary.sync(primary.id, primary.offset)
