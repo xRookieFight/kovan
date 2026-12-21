@@ -4,10 +4,12 @@ import concurrent.futures
 import contextlib
 import os
 import pathlib
+import random
 import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -64,6 +66,19 @@ class Client:
     def close(self):
         self.stream.close()
         self.sock.close()
+
+
+def eventually(check, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if check():
+                return
+        except (OSError, EOFError):
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError("condition not reached")
+        time.sleep(0.05)
 
 
 @contextlib.contextmanager
@@ -364,6 +379,155 @@ class Kovan(unittest.TestCase):
             self.assertEqual(c.call("MGET", *[f"c{n}" for n in range(16)]), [b"250"] * 16)
             self.assertEqual(c.call("DBSIZE"), 16 * 251)
             self.assertEqual(c.call("MGET", *[f"k{n}:249" for n in range(16)]), [b"249"] * 16)
+
+    @unittest.skipIf(os.name == "nt", "terminate does not send SIGTERM on Windows")
+    def test_shutdown_with_pending_writes(self):
+        with server(self.root, "--threads", "4") as (number, proc):
+            c = self.client(number)
+            self.assertEqual(c.call("SET", "large", b"x" * 131072), b"OK")
+            clients = [self.client(number) for _ in range(12)]
+            for client in clients:
+                client.sock.sendall(frame("GET", "large") * 128)
+            self.assertEqual(c.call("PING"), b"PONG")
+            proc.terminate()
+            self.assertEqual(proc.wait(8), 0)
+        with server(self.root) as (number, _):
+            self.assertEqual(self.client(number).call("GET", "large"), b"x" * 131072)
+
+    def test_malformed_mixed_pipeline(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            c = self.client(number)
+            # big enough that its two GET replies cross the 64 KiB batch the engine answers per lock
+            value = b"v\r\n" * 30000
+            head = (frame("SET", "a", value) + frame("GET", "a") + frame("MULTI") + frame("INCR", "n") +
+                    frame("EXEC") + frame("get", "a"))
+            for start in range(0, len(head), 1021):
+                c.sock.sendall(head[start:start + 1021])
+            self.assertEqual([read(c.stream) for _ in range(6)], [b"OK", value, b"OK", b"QUEUED", [1], value])
+            tail = frame("SET", "b", "1")
+            c.sock.sendall(tail[:9])
+            self.assertEqual(self.client(number).call("PING"), b"PONG")
+            c.sock.sendall(tail[9:] + frame("PING") + b"*2\r\n$3\r\nGET\r\n$1\r\nab\r\n" + frame("SET", "after", "x"))
+            self.assertEqual(read(c.stream), b"OK")
+            self.assertEqual(read(c.stream), b"PONG")
+            self.assertEqual(read(c.stream), b"-ERR Protocol error")
+            self.assertEqual(c.stream.read(), b"")
+            bulk = self.client(number)
+            body = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$70000\r\n" + b"w" * 70000 + b"XX"
+            for start in range(0, len(body), 9000):
+                bulk.sock.sendall(body[start:start + 9000])
+            self.assertEqual(read(bulk.stream), b"-ERR Protocol error")
+            self.assertEqual(bulk.stream.read(), b"")
+            self.assertEqual(self.client(number).call("MGET", "b", "after", "k", "n"), [b"1", None, None, b"1"])
+
+    def test_stalled_frames_do_not_block_others(self):
+        for threads in ("1", "4"):
+            with server(self.root / threads, "--aof-enabled", "false", "--threads", threads) as (number, _):
+                body = frame("SET", "big", b"y" * 200000)
+                stalled = self.client(number)
+                header = self.client(number)
+                other = self.client(number)
+                stalled.sock.sendall(body[:100])
+                header.sock.sendall(b"*2\r\n$3\r\nGE")
+                self.assertEqual(other.call("PING"), b"PONG")
+                stalled.sock.sendall(body[100:150000])
+                self.assertEqual(other.call("SET", "x", "1"), b"OK")
+                header.sock.sendall(b"T\r\n$1\r\nx\r\n")
+                self.assertEqual(read(header.stream), b"1")
+                self.assertEqual(other.call("GET", "big"), None)
+                stalled.sock.sendall(body[150000:] + frame("STRLEN", "big"))
+                self.assertEqual([read(stalled.stream) for _ in range(2)], [b"OK", 200000])
+
+    def test_subscriber_pipeline_order(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            sub = self.client(number)
+            pub = self.client(number)
+            data = frame("SUBSCRIBE", "ch") + frame("GET", "k") + frame("SET", "k", "v") + frame("PING")
+            for i in range(len(data)):
+                sub.sock.sendall(data[i:i + 1])
+            refused = b"-ERR command not allowed while subscribed"
+            self.assertEqual([read(sub.stream) for _ in range(4)],
+                             [[b"subscribe", b"ch", 1], refused, refused, [b"pong", b""]])
+            self.assertEqual(pub.call("PUBLISH", "ch", "m1"), 1)
+            sub.sock.sendall(frame("PING", "after"))
+            self.assertEqual(read(sub.stream), [b"message", b"ch", b"m1"])
+            self.assertEqual(read(sub.stream), [b"pong", b"after"])
+            sub.sock.sendall(frame("UNSUBSCRIBE", "ch") + frame("SET", "k", "v") + frame("GET", "k"))
+            self.assertEqual([read(sub.stream) for _ in range(3)], [[b"unsubscribe", b"ch", 0], b"OK", b"v"])
+            self.assertEqual(pub.call("PUBLISH", "ch", "m2"), 0)
+            sub.sock.sendall(frame("SUBSCRIBE", "ch") + frame("QUIT"))
+            self.assertEqual([read(sub.stream) for _ in range(2)], [[b"subscribe", b"ch", 1], b"OK"])
+            self.assertEqual(sub.stream.read(), b"")
+            eventually(lambda: pub.call("PUBLISH", "ch", "m3") == 0)
+
+    def test_disconnects_release_sessions(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4", "--max-connections", "6") as (number, _):
+            big = b"z" * 100000
+            setup = Client(number)
+            self.assertEqual(setup.call("SET", "big", big), b"OK")
+            setup.close()
+            for n in range(30):
+                sock = socket.create_connection(("127.0.0.1", number), 5)
+                try:
+                    if n % 3 == 0:
+                        sock.sendall(frame("GET", "big") * 64)
+                    elif n % 3 == 1:
+                        sock.sendall(frame("SET", "partial", big)[:5000])
+                    else:
+                        sock.sendall(frame("SUBSCRIBE", "gone") + b"*1\r\n$4\r\nPI")
+                except OSError:
+                    pass
+                finally:
+                    sock.close()
+            def full():
+                clients = []
+                try:
+                    for _ in range(6):
+                        clients.append(Client(number))
+                    if any(c.call("PING") != b"PONG" for c in clients):
+                        return False
+                    info = clients[0].call("INFO")
+                    return b"connected_clients:6\r\n" in info and clients[0].call("PUBLISH", "gone", "x") == 0
+                finally:
+                    for c in clients:
+                        c.close()
+            eventually(full)
+            c = self.client(number)
+            self.assertEqual(c.call("EXISTS", "partial"), 0)
+            self.assertEqual(c.call("STRLEN", "big"), 100000)
+
+    def test_parallel_fragmented_pipelines(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            rounds = 40
+            def worker(n):
+                client = Client(number)
+                rng = random.Random(n)
+                values = [bytes([65 + n, 48 + i % 10]) * 3000 for i in range(rounds)]
+                data = b"".join(frame("SET", f"k{n}", values[i]) + frame("GET", f"k{n}") + frame("INCR", "shared") +
+                                frame("MULTI") + frame("INCR", f"c{n}") + frame("GET", f"k{n}") + frame("EXEC")
+                                for i in range(rounds))
+                def send():
+                    start = 0
+                    while start < len(data):
+                        size = rng.randint(1, 5000)
+                        client.sock.sendall(data[start:start + size])
+                        start += size
+                sender = threading.Thread(target=send)
+                sender.start()
+                try:
+                    shared = []
+                    for i in range(rounds):
+                        replies = [read(client.stream) for _ in range(7)]
+                        shared.append(replies[2])
+                        self.assertEqual(replies[:2] + replies[3:], [b"OK", values[i], b"OK", b"QUEUED", b"QUEUED",
+                                                                     [i + 1, values[i]]], (n, i))
+                    return shared
+                finally:
+                    sender.join()
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(16) as pool:
+                counts = sorted(x for row in pool.map(worker, range(16)) for x in row)
+            self.assertEqual(counts, list(range(1, 16 * rounds + 1)))
 
     def test_recovery(self):
         with server(self.root, "--aof-fsync", "always") as (number, proc):

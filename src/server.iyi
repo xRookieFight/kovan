@@ -9,16 +9,31 @@ import std/signal::{Signal}
 import std/tls::{TlsServerConfig, TlsFrozenServerConfig, TlsServer, TlsClient}
 import std/text
 
-# What every connection's worker shares: the engine behind its lock and the stop signal.
+# With one scheduler every engine operation completes before another session runs.
+class LocalEngine
+  def initialize(@value : Engine)
+  end
+
+  def lock(&block : Engine -> _) : Nil | Cancelled
+    yield @value
+    nil
+  end
+
+  def get(&block : Engine -> R) : R | Cancelled forall R
+    yield @value
+  end
+end
+
+alias Access = LocalEngine | Mutex(Engine)
+
 class Link
-  getter engine : Mutex(Engine)
   getter stop = Channel(Int32).new(0)
   getter stopping = Atomic(Int32).new(0)
   getter connections = Atomic(Int32).new(0)
   getter tls : TlsFrozenServerConfig?
   getter timeout_ms : Int32
 
-  def initialize(@engine : Mutex(Engine), @tls : TlsFrozenServerConfig?, @timeout_ms : Int32)
+  def initialize(@tls : TlsFrozenServerConfig?, @timeout_ms : Int32)
   end
 
   def stopping? : Bool
@@ -27,17 +42,21 @@ class Link
 end
 
 pub class Server
-  @engine : Mutex(Engine)
+  @engine : Access
   @link : Link
 
   def initialize(@config : Config)
-    copy = @config.frozen
-    @engine = Mutex.new { Engine.new(Config.new(copy)) }
+    if @config.int("threads") == 1
+      @engine = LocalEngine.new(Engine.new(@config))
+    else
+      copy = @config.frozen
+      @engine = Mutex.new { Engine.new(Config.new(copy)) }
+    end
     tls = nil
     if @config.enabled("tls_enabled")
       tls = TlsServerConfig.from_pem(File.read(@config["cert"]), File.read(@config["key"])).or_panic.frozen
     end
-    @link = Link.new(@engine, tls, @config.int("timeout") * 1000)
+    @link = Link.new(tls, @config.int("timeout") * 1000)
   end
 
   def log(message : String) : Nil
@@ -53,7 +72,7 @@ pub class Server
     @engine.lock { |e| e.journal.open }.or_panic
     listener = IyiSocket.listen(@config["bind"], @config.int("port"))
     metrics = @config.enabled("metrics_enabled") ? IyiSocket.listen("127.0.0.1", @config.int("metrics_port")) : nil
-    IyiWorkers.count = @config.int("threads")
+    IyiWorkers.count = @config.int("threads") if @config.int("threads") > 1
     log("Kovan ready on port #{listener.local_port}")
     link = @link
     group do |g|
@@ -92,7 +111,12 @@ pub class Server
             accepted.close
           else
             link.connections.add(1)
-            Server.start_session(g, link, accepted.fd, accepted.family)
+            engine = @engine
+            if engine.is_a?(LocalEngine)
+              Server.start_local(g, link, engine, accepted)
+            else
+              Server.start_session(g, link, engine, accepted.fd, accepted.family)
+            end
           end
         elsif !link.stopping?
           sleep(10)
@@ -106,21 +130,29 @@ pub class Server
     log("Kovan stopped")
   end
 
-  # The socket crosses to the worker as its descriptor and family, which are Share.
-  protected def self.start_session(g : IyiGroup, link : Link, fd : Int32, family : Int32) : Nil
-    g.spawn(unit: :new) do
-      socket = IyiSocket.new(fd, family)
-      serve(link, socket)
-      link.connections.sub(1)
+  protected def self.start_local(g : IyiGroup, link : Link, engine : LocalEngine, socket : IyiSocket) : Nil
+    g.spawn(unit: :same) do
+      defer link.connections.sub(1)
+      serve(link, engine, socket)
       0
     end
   end
 
-  private def self.serve(link : Link, socket : IyiSocket) : Nil
+  # The socket crosses to the worker as its descriptor and family, which are Share.
+  protected def self.start_session(g : IyiGroup, link : Link, engine : Mutex(Engine), fd : Int32, family : Int32) : Nil
+    g.spawn(unit: :new) do
+      socket = IyiSocket.new(fd, family)
+      defer link.connections.sub(1)
+      serve(link, engine, socket)
+      0
+    end
+  end
+
+  private def self.serve(link : Link, engine : Access, socket : IyiSocket) : Nil
     defer socket.close
     socket.read_timeout_ms = link.timeout_ms
     socket.write_timeout_ms = 5000
-    opened = link.engine.get { |e| e.open }
+    opened = engine.get { |e| e.open }
     return unless opened.is_a?(Tuple)
     id, messages = opened
     group do |own|
@@ -130,20 +162,20 @@ pub class Server
       end
       if tls = link.tls
         stream = TlsServer.over(socket, tls)
-        exchange(stream, link, id, messages) if stream.is_a?(TlsServer)
+        exchange(stream, link, engine, id, messages) if stream.is_a?(TlsServer)
       else
-        exchange(socket, link, id, messages)
+        exchange(socket, link, engine, id, messages)
       end
       own.cancel_children
       0
     end
-    link.engine.lock { |e| e.disconnect(id) }
+    engine.lock { |e| e.disconnect(id) }
   end
 
-  private def self.exchange(io : IyiSocket | TlsServer, link : Link, id : Int64, messages : Channel(String)) : Nil
+  private def self.exchange(io : IyiSocket | TlsServer, link : Link, engine : Access, id : Int64, messages : Channel(String)) : Nil
     group do |g|
-      read_requests(io, link, id, messages, g)
-      link.engine.lock { |e| e.disconnect(id) }
+      read_requests(io, link, engine, id, messages, g)
+      messages.close
       0
     end
   end
@@ -154,20 +186,21 @@ pub class Server
       loop do
         reply = messages.receive
         break unless reply.is_a?(String)
+        break if io.closed?
         break unless io.write(reply).is_a?(Int32)
       end
-      io.close
+      io.is_a?(TlsServer) ? io.abort : io.close
       messages.close
       0
     end
   end
 
-  private def self.read_requests(io : IyiSocket | TlsServer, link : Link, id : Int64, messages : Channel(String), g : IyiGroup) : Nil
+  private def self.read_requests(io : IyiSocket | TlsServer, link : Link, engine : Access, id : Int64, messages : Channel(String), g : IyiGroup) : Nil
     data = ""
     needed = 0
     pushing = false
     quit = false
-    until quit || link.stopping?
+    until quit || link.stopping? || io.closed?
       part = io.read(16384)
       break unless part.is_a?(String) && !part.empty?
       if needed > data.bytesize + part.bytesize
@@ -175,6 +208,7 @@ pub class Server
         body = String::Builder.new(32768)
         body << data << part
         while body.bytesize < needed
+          return if io.closed?
           chunk = io.read(16384)
           return unless chunk.is_a?(String) && !chunk.empty?
           body << chunk
@@ -188,19 +222,20 @@ pub class Server
       while pos < data.bytesize
         from = pos
         input = data
-        result = link.engine.get { |e| e.serve(id, input, from) }
+        result = engine.get { |e| e.serve(id, input, from) }
         return unless result.is_a?(Tuple)
         reply, pos, needed, flags = result
         if flags & Engine::PUSH != 0 && !pushing
           pushing = true
           push_writer(g, io, messages)
         end
+        return if io.closed?
         return unless reply.empty? || io.write(reply).is_a?(Int32)
         quit = flags & Engine::QUIT != 0
         break if quit || needed > 0 || pos == from
       end
       data = pos >= data.bytesize ? "" : data[pos, data.bytesize - pos]
-      if io.is_a?(IyiSocket) && data.empty? && part.bytesize < 4096 && !quit && !link.stopping?
+      if io.is_a?(IyiSocket) && !io.closed? && data.empty? && part.bytesize < 4096 && !quit && !link.stopping?
         ready = IyiSocket.await_readable(io.fd, IyiSocket.bound(io.read_timeout_ms))
         break unless ready == true && io.fd >= 0
       end

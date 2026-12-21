@@ -41,7 +41,7 @@ pub class Config
       "tls_enabled" => "false", "cert" => "", "key" => "",
       "allow_replicaof" => "false", "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
       "metrics_enabled" => "false", "metrics_port" => "9121",
-      "log_level" => "info", "log_format" => "text", "threads" => "4",
+      "log_level" => "info", "log_format" => "text", "threads" => "1",
     }
     unless path.empty?
       doc = TOML.parse?(File.read(path))

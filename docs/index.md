@@ -10,7 +10,7 @@ Copy kovan.example.toml to kovan.toml. Run kovan check-config --config kovan.tom
 
 The default limit is 512 MiB of estimated data. Reserve extra memory for the runtime, clients, replication backlog and snapshots. The default eviction policy approximates LRU. Set noeviction to reject writes at capacity. Keys are partitioned into 16 logical databases.
 
-Connections are served by threads worker threads, 4 by default, set with threads in the server section, --threads or KOVAN_THREADS. Each worker reads sockets, waits for large request bodies and writes replies for its connections. Requests are parsed and executed one batch at a time behind a single engine lock, so transactions, WATCH, multi key commands, publication order, the journal and replication offsets behave as on one thread. Use at most one thread per available core. Set 1 to keep connection work on a single worker.
+Kovan defaults to one thread, which avoids lock contention on pipelined requests. To distribute socket work across cores, set threads in the server section, pass --threads or set KOVAN_THREADS. Each worker reads sockets, waits for large request bodies and writes replies for its connections. With multiple workers, requests are parsed and executed one batch at a time behind a single engine lock, so transactions, WATCH, multi key commands, publication order, the journal and replication offsets behave as on one thread. Use at most one thread per available core. Set 1 to keep connection work on a single worker.
 
 ## Security and monitoring
 
