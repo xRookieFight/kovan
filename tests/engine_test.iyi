@@ -3,6 +3,7 @@ module tests/engine_test
 import src/config::{Config}
 import src/engine::{Engine}
 import src/protocol::{Resp}
+import std/list::{List}
 
 engine = Engine.new(Config.new(["--aof-enabled", "false"]))
 a = engine.connect
@@ -91,3 +92,38 @@ fast.command(one, ["FLUSHDB"])
 raise "partial flush" unless fast.used > 0 && fast.used == fast.journal.stores[0].used
 fast.journal.restore(Resp.pack(["RESET"]))
 raise "reset totals" unless fast.used == 0
+
+unlocked = Engine.new(Config.new(["--aof-enabled", "false"]))
+guest = unlocked.connect
+raise "open session" unless guest.auth
+raise "auth without password" unless unlocked.command(guest, ["AUTH", "anything"]).starts_with?("-ERR")
+raise "open session kept" unless guest.auth
+raise "replicaof default" unless unlocked.command(guest, ["REPLICAOF", "127.0.0.1", "6380"]).starts_with?("-NOPERM")
+raise "primary changed" unless unlocked.primary.empty?
+
+entries = [] of String
+Config.new(["--aof-enabled", "false"]).frozen.each { |entry| entries << entry }
+entries[entries.size - 1] = "local-secret"
+locked = Engine.new(Config.new(List.new(entries)))
+stranger = locked.connect
+raise "locked session" if stranger.auth
+[["PING"], ["GET", "k"], ["SELECT", "1"], ["CONFIG", "GET", "*"], ["FLUSHALL"], ["PSYNC", "?", "-1"], ["MULTI"], ["HELLO", "2"]].each do |request|
+  raise "anonymous #{request[0]}" unless locked.command(stranger, request).starts_with?("-NOAUTH")
+end
+raise "anonymous fast get" unless locked.fetch_string(stranger, "k").starts_with?("-NOAUTH")
+raise "anonymous fast set" unless locked.store_string(stranger, "k", "v").starts_with?("-NOAUTH")
+raise "wrong password" unless locked.command(stranger, ["AUTH", "local-secreT"]).starts_with?("-WRONGPASS")
+raise "short password" unless locked.command(stranger, ["AUTH", "local"]).starts_with?("-WRONGPASS")
+raise "other user" unless locked.command(stranger, ["AUTH", "admin", "local-secret"]).starts_with?("-WRONGPASS")
+raise "hello wrong password" unless locked.command(stranger, ["HELLO", "2", "AUTH", "default", "nope"]).starts_with?("-WRONGPASS")
+raise "still locked" if stranger.auth
+raise "auth" unless locked.command(stranger, ["AUTH", "local-secret"]) == "+OK\r\n"
+raise "authenticated get" unless locked.fetch_string(stranger, "k") == Resp.null
+raise "password in config" if locked.command(stranger, ["CONFIG", "GET", "*"]).includes?("local-secret")
+locked.command(stranger, ["MULTI"])
+raise "auth in multi" unless locked.command(stranger, ["AUTH", "local-secret"]).starts_with?("-ERR")
+locked.command(stranger, ["DISCARD"])
+raise "failed auth revokes" if locked.command(stranger, ["AUTH", "wrong"]) != "-WRONGPASS invalid username or password\r\n" || stranger.auth
+hello = locked.connect
+raise "hello auth" unless locked.command(hello, ["HELLO", "2", "AUTH", "default", "local-secret"]).starts_with?("*")
+raise "hello session" unless hello.auth

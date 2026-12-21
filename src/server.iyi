@@ -52,11 +52,15 @@ pub class Server
       copy = @config.frozen
       @engine = Mutex.new { Engine.new(Config.new(copy)) }
     end
-    tls = nil
-    if @config.enabled("tls_enabled")
-      tls = TlsServerConfig.from_pem(File.read(@config["cert"]), File.read(@config["key"])).or_panic.frozen
-    end
-    @link = Link.new(tls, @config.int("timeout") * 1000)
+    @link = Link.new(Server.load_tls(@config), @config.int("timeout") * 1000)
+  end
+
+  def self.load_tls(config : Config) : TlsFrozenServerConfig?
+    return nil unless config.enabled("tls_enabled")
+    cert = config["cert"]
+    key = config["key"]
+    raise "TLS cert and key must be files" unless File.file?(cert) && File.file?(key)
+    TlsServerConfig.from_pem(File.read(cert), File.read(key)).or_panic.frozen
   end
 
   def log(message : String) : Nil

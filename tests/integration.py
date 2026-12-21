@@ -134,6 +134,20 @@ class Kovan(unittest.TestCase):
         self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"], ["--threads", "0"]]:
             self.assertNotEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0)
+        missing = str(self.root / "missing.pem")
+        for options in [["--bind", "::"], ["--bind", ""], ["--protected-mode", "TRUE"], ["--allow-replicaof", "yes"],
+                        ["--password", "local-test"], ["--tls-enabled", "true", "--cert", missing, "--key", missing]]:
+            self.assertNotEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0, options)
+        for options in [["--bind", "::1"], ["--bind", "localhost"], ["--bind", "0.0.0.0", "--protected-mode", "false"]]:
+            self.assertEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0, options)
+        guarded = {**env, "KOVAN_PASSWORD": "local-test"}
+        self.assertEqual(subprocess.run(command + ["--bind", "0.0.0.0"], env=guarded, capture_output=True).returncode, 0)
+        moved = {**env, "KOVAN_PASSWORD_ENV": "KOVAN_TEST_SECRET", "KOVAN_TEST_SECRET": "local-test"}
+        self.assertEqual(subprocess.run(command + ["--bind", "0.0.0.0"], env=moved, capture_output=True).returncode, 0)
+        moved = {**guarded, "KOVAN_PASSWORD_ENV": "KOVAN_TEST_SECRET", "KOVAN_TEST_SECRET": ""}
+        self.assertNotEqual(subprocess.run(command + ["--bind", "0.0.0.0"], env=moved, capture_output=True).returncode, 0)
+        path.write_text('[security]\npassword = "local-test"\n')
+        self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         path.write_text("[server")
         self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
 
@@ -179,6 +193,23 @@ class Kovan(unittest.TestCase):
                     body = stream.read()
                 self.assertIn(b"HTTP/1.1 200 OK", body)
                 self.assertIn(b"kovan_commands_total ", body)
+                self.assertNotIn(b"local-test", body)
+            self.assertTrue(self.client(number).call("GET", "large").startswith(b"-NOAUTH"))
+            try:
+                addresses = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            except socket.gaierror:
+                addresses = []
+            for address in {info[4][0] for info in addresses}:
+                if address.startswith("127."):
+                    continue
+                with socket.socket() as probe:
+                    try:
+                        probe.bind((address, 0))
+                    except OSError:
+                        continue
+                    probe.settimeout(1)
+                    with self.assertRaises(OSError):
+                        probe.connect((address, metrics))
 
     def test_protocol(self):
         with server(self.root) as (number, _):
@@ -603,11 +634,26 @@ class Kovan(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                         "-keyout", key, "-out", cert], check=True, capture_output=True)
+        check = [BIN, "check-config", "--tls-enabled", "true", "--cert", cert, "--key", key]
+        self.assertEqual(subprocess.run(check, env={**os.environ, "KOVAN_PASSWORD": ""}, capture_output=True).returncode, 0)
+        for invalid_key in [cert, str(self.root)]:
+            result = subprocess.run([*check[:-1], invalid_key], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(b"Configuration OK", result.stdout)
         with server(self.root, "--tls-enabled", "true", "--cert", cert, "--key", key, password="example") as (number, _):
             c = self.client(number, ssl.create_default_context(cafile=cert))
             self.assertTrue(c.call("get", "key").startswith(b"-NOAUTH"))
             self.assertEqual(c.call("AUTH", "example"), b"OK")
             self.assertEqual(c.call("PING"), b"PONG")
+            with self.assertRaises(ssl.SSLError):
+                self.client(number, ssl.create_default_context())
+            plain = self.client(number)
+            plain.sock.settimeout(3)
+            try:
+                reply = plain.call("PING")
+            except (OSError, EOFError, ValueError):
+                reply = None
+            self.assertNotEqual(reply, b"PONG")
 
     @unittest.skipUnless(os.getenv("REFERENCE_PORT"), "requires disposable Redis")
     def test_redis(self):
