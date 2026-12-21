@@ -81,3 +81,13 @@ delta = fast.journal.sync(fast.journal.id, offset2)
 raise "journal encoding" unless delta == Resp.pack(["12", "\0k", "string", "0", "\r\n"])
 raise "dirty leak" unless fast.journal.stores[12].dirty.empty?
 raise "accounting" unless fast.commands == 18
+
+fast.store_string(one, "\0k", "longer")
+raise "database totals" unless fast.used == fast.journal.stores.sum { |db| db.used }
+size = fast.used
+fast.journal.restore(fast.journal.image)
+raise "image totals" unless fast.used == size
+fast.command(one, ["FLUSHDB"])
+raise "partial flush" unless fast.used > 0 && fast.used == fast.journal.stores[0].used
+fast.journal.restore(Resp.pack(["RESET"]))
+raise "reset totals" unless fast.used == 0

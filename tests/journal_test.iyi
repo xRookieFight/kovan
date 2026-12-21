@@ -6,6 +6,7 @@ import src/protocol::{Resp}
 import std/file::{File}
 import std/dir::{Dir}
 import std/random::{Random}
+import std/digest::{CRC32}
 
 journal = Journal.new(Config.new(["--config", "kovan.example.toml"]))
 journal.stores[0].execute(["SET", "a", "abc"])
@@ -26,3 +27,66 @@ replay.verify(directory + "/append.kvn")
 raise "append after rewrite" unless replay.stores[0].execute(["GET", "k"]) == "$2\r\nv2\r\n"
 File.delete(directory + "/append.kvn")
 Dir.delete(directory)
+
+def legacy(batch : String) : String
+  "KV1 #{batch.bytesize} #{CRC32.hexdigest(batch)}\r\n" + batch
+end
+
+big = "x" * 70000
+writes = [
+  {0, "k", "v"},
+  {12, "bin\r\nkey", ""},
+  {9, "", "\r\n$5\r\n"},
+  {10, "large", big},
+]
+["always", "everysec", "no"].each do |policy|
+  folder = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
+  settings = Config.new(["--directory", folder, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", policy])
+  writer = Journal.new(settings)
+  writer.open
+  start = File.read(folder + "/append.kvn")
+  expected = start
+  writes.each do |index, key, value|
+    writer.commit_string(index, key, value)
+    expected += legacy(Resp.pack([index.to_s, key, "string", "0", value]))
+  end
+  mixed = Resp.pack(["3", "h", "hash", "0", "f", "v"]) + Resp.pack(["0", "k"])
+  writer.commit(mixed)
+  expected += legacy(mixed)
+  writer.tick(true)
+  raise "string record bytes #{policy}" unless File.read(folder + "/append.kvn") == expected
+  raise "offset #{policy}" unless writer.offset == writes.size + 1
+  writer.close
+  reader = Journal.new(settings)
+  reader.verify(folder + "/append.kvn")
+  raise "replay deleted #{policy}" unless reader.stores[0].execute(["GET", "k"]) == "$-1\r\n"
+  raise "replay binary key #{policy}" unless reader.stores[12].execute(["GET", "bin\r\nkey"]) == "$0\r\n\r\n"
+  raise "replay empty key #{policy}" unless reader.stores[9].execute(["GET", ""]) == "$6\r\n\r\n$5\r\n\r\n"
+  raise "replay large #{policy}" unless reader.stores[10].execute(["GET", "large"]) == "$70000\r\n#{big}\r\n"
+  raise "replay hash #{policy}" unless reader.stores[3].execute(["HGET", "h", "f"]) == "$1\r\nv\r\n"
+  File.delete(folder + "/append.kvn")
+  Dir.delete(folder)
+end
+
+# A log written by the earlier writer, which framed every record through record and CRC32.hexdigest.
+folder = Dir.tempdir + "/kovan-journal-" + Random::Secure.hex(8)
+Dir.mkdir_p(folder, 0o700)
+File.write(folder + "/append.kvn", legacy(Resp.pack(["RESET"])) + legacy(Resp.pack(["0", "old", "string", "0", "kept"])))
+settings = Config.new(["--directory", folder, "--aof-enabled", "true", "--snapshot-enabled", "false", "--aof-fsync", "always"])
+resumed = Journal.new(settings)
+resumed.open
+raise "legacy replay" unless resumed.stores[0].execute(["GET", "old"]) == "$4\r\nkept\r\n"
+raise "record framing" unless resumed.record("abc") == legacy("abc")
+resumed.commit_string(0, "new", "value")
+resumed.close
+again = Journal.new(settings)
+again.verify(folder + "/append.kvn")
+raise "legacy append old" unless again.stores[0].execute(["GET", "old"]) == "$4\r\nkept\r\n"
+raise "legacy append new" unless again.stores[0].execute(["GET", "new"]) == "$5\r\nvalue\r\n"
+File.delete(folder + "/append.kvn")
+Dir.delete(folder)
+
+primary = Journal.new(Config.new(["--config", "kovan.example.toml", "--aof-enabled", "false"]))
+primary.sync(primary.id, primary.offset)
+primary.commit_string(5, "r", "w")
+raise "shipped string batch" unless primary.sync(primary.id, primary.offset - 1) == Resp.pack(["5", "r", "string", "0", "w"])

@@ -179,7 +179,7 @@ pub class Engine
   end
 
   def used : Int64
-    @journal.stores.sum { |db| db.used }
+    @journal.memory.total
   end
 
   def metrics : String

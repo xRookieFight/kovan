@@ -72,3 +72,53 @@ evict.evict
 raise "evict lru" unless evict.data.keys == ["new"] && evict.evicted == 1 && evict.used == 96 + 3 + 1
 evict.purge
 raise "evict keeps index" unless evict.data["new"].expires > 0
+
+lru = Store.new
+lru.evict
+raise "evict empty" unless lru.evicted == 0
+%w[a b c d e f].each { |key| lru.set_string(key, key) }
+lru.execute(["GET", "a"])
+lru.set_string("b", "bb")
+lru.execute(["EXPIRE", "c", "100"])
+lru.execute(["RENAME", "d", "g"])
+lru.execute(["DEL", "e"])
+lru.execute(["RPUSH", "h", "x"])
+order = [] of String
+until lru.data.empty?
+  before = lru.data.keys
+  lru.evict
+  order.concat(before - lru.data.keys)
+end
+raise "lru order #{order}" unless order == ["f", "a", "b", "c", "g", "h"]
+raise "lru accounting" unless lru.used == 0 && lru.evicted == 6
+lru.purge
+raise "lru drops ttl index" unless lru.execute(["DBSIZE"]) == ":0\r\n"
+
+again = Store.new
+again.set_string("x", "1")
+again.set_string("y", "2")
+again.execute(["SET", "x", "3"])
+again.execute(["SET", "y", "4", "PX", "100000"])
+again.execute(["HSET", "x", "f", "v"]) # wrong type, still a lookup
+again.evict
+raise "set and lookup order" unless again.data.keys == ["x"]
+again.execute(["DEL", "x"])
+expired = Entry.new("string", "z")
+expired.expires = 1_i64
+again.put("z", expired)
+again.set_string("w", "w")
+again.evict
+raise "evict expired first" unless again.data.keys == ["w"] && again.used == 98 && again.evicted == 2
+again.set_string("w", "longer")
+again.evict
+raise "evict last" unless again.data.empty? && again.used == 0 && again.evicted == 3
+again.set_string("w", "back")
+raise "reuse after empty" unless again.execute(["GET", "w"]) == "$4\r\nback\r\n" && again.used == 101
+
+big = Store.new
+1000.times { |i| big.set_string(i.to_s, "v") }
+500.times { |i| big.execute(["GET", (999 - 2 * i).to_s]) }
+500.times { big.evict }
+raise "bulk lru" unless big.data.keys.all?(&.to_i.odd?) && big.data.size == 500
+big.evict
+raise "bulk lru next" unless !big.data.has_key?("999")
