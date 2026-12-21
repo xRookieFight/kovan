@@ -1,0 +1,25 @@
+name: Feature request
+description: Submit a feature request for Kovan.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials and private data. Report vulnerabilities privately.
+  - type: textarea
+    id: field0
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: Use case and tradeoffs
+    validations:
+      required: true

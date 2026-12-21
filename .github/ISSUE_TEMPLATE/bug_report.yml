@@ -1,0 +1,31 @@
+name: Bug report
+description: Submit a bug report for Kovan.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials and private data. Report vulnerabilities privately.
+  - type: textarea
+    id: field0
+    attributes:
+      label: Kovan version and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: field3
+    attributes:
+      label: Actual result
+    validations:
+      required: true

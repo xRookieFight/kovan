@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/xRookieFight/kovan/security/advisories/new
+    about: Send sensitive reports to maintainers privately.
+  - name: Ask a question
+    url: https://github.com/xRookieFight/kovan/discussions
+    about: Discuss configuration, deployments and design.

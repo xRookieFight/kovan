@@ -1,0 +1,37 @@
+name: Redis compatibility
+description: Submit a redis compatibility for Kovan.
+labels: ["redis compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials and private data. Report vulnerabilities privately.
+  - type: textarea
+    id: field0
+    attributes:
+      label: Kovan and Redis versions
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: Client and protocol version
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: Command sequence
+    validations:
+      required: true
+  - type: textarea
+    id: field3
+    attributes:
+      label: Redis reply
+    validations:
+      required: true
+  - type: textarea
+    id: field4
+    attributes:
+      label: Kovan reply
+    validations:
+      required: true

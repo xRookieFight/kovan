@@ -1,0 +1,12 @@
+changelog:
+  categories:
+    - title: Breaking changes
+      labels: ["breaking change"]
+    - title: Features
+      labels: [enhancement]
+    - title: Compatibility and fixes
+      labels: [bug, "redis compatibility"]
+    - title: Performance
+      labels: [performance]
+    - title: Other changes
+      labels: ["*"]

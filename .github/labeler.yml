@@ -1,0 +1,21 @@
+"area: network":
+  - changed-files:
+      - any-glob-to-any-file: ["src/server.iyi"]
+"area: protocol":
+  - changed-files:
+      - any-glob-to-any-file: ["src/protocol.iyi","src/registry.iyi"]
+"area: storage":
+  - changed-files:
+      - any-glob-to-any-file: ["src/store.iyi","src/engine.iyi"]
+"area: persistence":
+  - changed-files:
+      - any-glob-to-any-file: ["src/journal.iyi"]
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file: [".github/**","Dockerfile","scripts/**"]
+"documentation":
+  - changed-files:
+      - any-glob-to-any-file: ["**/*.md","docs/**"]
+"performance":
+  - changed-files:
+      - any-glob-to-any-file: ["benchmarks/**"]

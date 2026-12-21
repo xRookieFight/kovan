@@ -1,0 +1,37 @@
+name: Performance report
+description: Submit a performance report for Kovan.
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials and private data. Report vulnerabilities privately.
+  - type: textarea
+    id: field0
+    attributes:
+      label: Hardware and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: Kovan and compiler versions
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: Workload and exact benchmark command
+    validations:
+      required: true
+  - type: textarea
+    id: field3
+    attributes:
+      label: Persistence settings and measurements
+    validations:
+      required: true
+  - type: textarea
+    id: field4
+    attributes:
+      label: Baseline for comparison
+    validations:
+      required: true

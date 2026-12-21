@@ -1,12 +1,14 @@
-# Local measurements
+# Reproducing the comparison
 
-Run `make benchmark` for a release build and a loopback baseline. Run
-`python3 benchmarks/run.py --aof` to include journal writes.
-Use `python3 benchmarks/run.py --soak 86400` for the 24 hour gate.
-The probe starts its own process in a temporary directory and checks every reply.
-It prints JSON lines and samples resident memory on Linux. The throughput
-includes Python client overhead. Latency describes a whole batch.
+Build with make release on Linux. Install redis-server, redis-benchmark, Python 3 and taskset. Use two available physical cores on an otherwise idle host.
 
-The soak uses one connection, 32 pairs of SET and GET per batch and a 100 ms
-pause between batches. This is a stability test, not a saturation benchmark.
-A successful run ends with a completed record after server shutdown.
+```sh
+python3 benchmarks/compare.py --server-cpu 2 --client-cpu 4 --rounds 3
+python3 benchmarks/run.py --soak 86400
+```
+
+The comparison starts fresh local servers with persistence disabled, warms them up and alternates run order. Each workload issues 100000 requests from 50 clients using 64 byte values and a space of 10000 keys. Report SET and GET separately at pipeline depths 1 and 32. Compare requests per second alongside p99 latency. Record CPU model, OS, compiler, server versions and the exact commit.
+
+Run make benchmark for a local baseline or python3 benchmarks/run.py --aof to include journal writes. The Python client checks every reply and samples resident memory on Linux. Latency covers a whole batch.
+
+The soak uses one connection and 32 pairs of SET and GET per batch with a 100 ms pause. Look for the completed record after shutdown. A full uninterrupted day is required. A short run only checks the harness. Neither test measures disk durability or performance over a remote network.
