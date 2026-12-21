@@ -526,8 +526,12 @@ pub class Store
     case cmd
     when "LLEN" then return Resp.integer(list.size)
     when "LPUSH", "RPUSH"
-      a[2, a.size - 2].each do |s|
-        cmd == "LPUSH" ? list.unshift(s) : list << s
+      values = a[2, a.size - 2]
+      if cmd == "LPUSH"
+        # one splice for the batch, unshift per value would move the whole list each time
+        list[0, 0] = values.reversed
+      else
+        list.concat(values)
       end
       put(a[1], value)
       return Resp.integer(list.size)

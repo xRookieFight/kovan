@@ -20,6 +20,15 @@ raise "wrong type" unless db.execute(["HGET", "s", "f"]).starts_with?("-WRONGTYP
 db.execute(["DEL", "s", "l", "h"])
 raise "freed" unless db.used == 0
 
+raise "LPUSH count" unless db.execute(["LPUSH", "q", "a", "b"]) == ":2\r\n"
+raise "LPUSH again" unless db.execute(["LPUSH", "q", "c", "d", "e"]) == ":5\r\n"
+raise "RPUSH batch" unless db.execute(["RPUSH", "q", "x", "y"]) == ":7\r\n"
+raise "push order" unless db.data["q"].dump == ["list", "0", "e", "d", "c", "b", "a", "x", "y"]
+raise "LPOP count" unless db.execute(["LPOP", "q", "2"]) == "*2\r\n$1\r\ne\r\n$1\r\nd\r\n"
+raise "RPOP count" unless db.execute(["RPOP", "q", "2"]) == "*2\r\n$1\r\ny\r\n$1\r\nx\r\n"
+raise "LPOP drains" unless db.execute(["LPOP", "q", "9"]) == "*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n"
+raise "drained key" unless db.data["q"]?.nil? && db.used == 0
+
 db.dirty.clear
 db.set_string("k", "abc")
 raise "set_string cost" unless db.used == 96 + 1 + 3
