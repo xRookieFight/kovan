@@ -30,6 +30,7 @@ class Link
   getter stop = Channel(Int32).new(0)
   getter stopping = Atomic(Int32).new(0)
   getter connections = Atomic(Int32).new(0)
+  getter failed = Atomic(Int32).new(0)
   getter tls : TlsFrozenServerConfig?
   getter timeout_ms : Int32
 
@@ -38,6 +39,16 @@ class Link
 
   def stopping? : Bool
     @stopping.get != 0
+  end
+
+  def failed? : Bool
+    @failed.get != 0
+  end
+
+  # The panic already printed why, the server only has to stop.
+  def fail : Nil
+    @failed.set(1)
+    @stopping.set(1)
   end
 end
 
@@ -52,11 +63,15 @@ pub class Server
       copy = @config.frozen
       @engine = Mutex.new { Engine.new(Config.new(copy)) }
     end
-    tls = nil
-    if @config.enabled("tls_enabled")
-      tls = TlsServerConfig.from_pem(File.read(@config["cert"]), File.read(@config["key"])).or_panic.frozen
-    end
-    @link = Link.new(tls, @config.int("timeout") * 1000)
+    @link = Link.new(Server.load_tls(@config), @config.int("timeout") * 1000)
+  end
+
+  def self.load_tls(config : Config) : TlsFrozenServerConfig?
+    return nil unless config.enabled("tls_enabled")
+    cert = config["cert"]
+    key = config["key"]
+    raise "TLS cert and key must be files" unless File.file?(cert) && File.file?(key)
+    TlsServerConfig.from_pem(File.read(cert), File.read(key)).or_panic.frozen
   end
 
   def log(message : String) : Nil
@@ -69,7 +84,8 @@ pub class Server
   end
 
   def run : Nil
-    @engine.lock { |e| e.journal.open }.or_panic
+    repaired = @engine.get { |e| e.journal.open; e.journal.repaired }.or_panic
+    log("Cut an unfinished #{repaired} byte record from the end of the append only file") if repaired > 0
     listener = IyiSocket.listen(@config["bind"], @config.int("port"))
     metrics = @config.enabled("metrics_enabled") ? IyiSocket.listen("127.0.0.1", @config.int("metrics_port")) : nil
     IyiWorkers.count = @config.int("threads") if @config.int("threads") > 1
@@ -79,32 +95,36 @@ pub class Server
       g.spawn(unit: :same) do
         Signal.wait(Signal::INT, Signal::TERM)
         link.stopping.set(1)
-        listener.close
-        metrics.close if metrics
-        link.stop.close
         0
       end
       g.spawn(unit: :same) do
-        until link.stopping?
-          sleep(250)
-          @engine.lock { |e| e.maintain }
+        Server.guard(link) do
+          until link.stopping?
+            sleep(250)
+            @engine.lock { |e| e.maintain }
+          end
         end
         0
       end
       g.spawn(unit: :same) do
-        until link.stopping?
-          replicate unless @engine.get { |e| e.primary }.or("").empty?
-          sleep(100)
+        Server.guard(link) do
+          until link.stopping?
+            replicate unless @engine.get { |e| e.primary }.or("").empty?
+            sleep(100)
+          end
         end
         0
       end
       if metrics
         g.spawn(unit: :same) do
-          export_metrics(metrics)
+          Server.guard(link) { export_metrics(metrics) }
           0
         end
       end
       until link.stopping?
+        # Bounded, so a stop is seen before the next client arrives. The listener stays open
+        # until then, since waiting on one that another task closed panics.
+        next unless IyiSocket.await_readable(listener.fd, 100) == true
         accepted = listener.accept
         if accepted.is_a?(IyiSocket)
           if link.connections.get >= @config.int("max_connections")
@@ -122,18 +142,41 @@ pub class Server
           sleep(10)
         end
       end
+      listener.close
+      metrics.close if metrics
+      link.stop.close
+      # Only the signal task is still waiting then, and nothing else would wake it.
+      g.cancel_children if link.failed?
+      0
     end
     @engine.lock do |e|
       e.journal.tick(true)
       e.journal.close
     end.or_panic
+    if @link.failed?
+      log("Kovan stopped after a failure")
+      exit(1)
+    end
     log("Kovan stopped")
+  end
+
+  # Runs body as a task of its own group and reads its panic, which then stops the server.
+  # Left to the server's group, the panic would cancel every sibling while accept kept waiting.
+  protected def self.guard(link : Link, &body : -> _) : Nil
+    group do |own|
+      task = own.spawn(unit: :same) do
+        body.call
+        0
+      end
+      link.fail if task.value.is_a?(Panicked)
+      0
+    end
   end
 
   protected def self.start_local(g : IyiGroup, link : Link, engine : LocalEngine, socket : IyiSocket) : Nil
     g.spawn(unit: :same) do
       defer link.connections.sub(1)
-      serve(link, engine, socket)
+      guard(link) { serve(link, engine, socket) }
       0
     end
   end
@@ -143,7 +186,7 @@ pub class Server
     g.spawn(unit: :new) do
       socket = IyiSocket.new(fd, family)
       defer link.connections.sub(1)
-      serve(link, engine, socket)
+      guard(link) { serve(link, engine, socket) }
       0
     end
   end

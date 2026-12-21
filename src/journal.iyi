@@ -25,6 +25,8 @@ pub class Journal
   getter offset = 0_i64
   getter last_save = 0_i64
   getter id = Random::Secure.hex(20)
+  # Bytes of an unfinished last record that open cut from the log.
+  getter repaired = 0_i64
   @history = [] of String
   @history_size = 0_i64
   @pending = false
@@ -38,6 +40,9 @@ pub class Journal
   @everysec : Bool
   @shipping = false
   @appender : IyiIO? = nil
+  # Set while the log is written and left set by a write that raised: the log may then end in
+  # part of a record, so nothing goes to it again until a rewrite replaces it.
+  @torn = false
   # Record header at 0, the frame of a string write at 64 and its tail at 128.
   @scratch = Pointer(UInt8).malloc(192_u64)
 
@@ -115,30 +120,59 @@ pub class Journal
     end
   end
 
-  def verify(path : String) : Nil
+  # Replays path and answers how many of its bytes hold whole records. With torn, a last record
+  # that stops early, as a crash or a full disk leaves it, ends the replay instead of failing it.
+  # A checksum mismatch always fails, so only the very end of a file is ever given up.
+  def verify(path : String, torn : Bool = false) : Int64
     data = File.read(path)
     raise "empty persistence file" if data.empty?
     pos = 0
     while pos < data.bytesize
+      start = pos
       stop = data.byte_index("\r\n", pos)
-      raise "incomplete storage header" unless stop
+      unless stop
+        rest = data[pos, data.bytesize - pos]
+        return start.to_i64 if torn && start > 0 && rest.bytesize < 32 && ("KV1 ".starts_with?(rest) || rest.starts_with?("KV1 "))
+        raise "incomplete storage header"
+      end
       header = data[pos, stop - pos].split(' ')
       raise "unknown storage format" unless header.size == 3 && header[0] == "KV1"
       count = header[1].to_i?
       pos = stop + 2
+      return start.to_i64 if torn && start > 0 && count && count > data.bytesize - pos
       raise "incomplete storage record" unless count && count > 0 && count <= data.bytesize - pos
       batch = data[pos, count]
       raise "checksum mismatch" unless CRC32.hexdigest(batch) == header[2]
       restore(batch)
       pos += count
     end
+    pos.to_i64
+  end
+
+  # A save that failed leaves its temporary file behind, and on a full disk that file is what
+  # keeps the next save from fitting.
+  private def sweep : Nil
+    directory = @config["directory"]
+    Dir.children(directory).each do |name|
+      prefix = name.starts_with?("dump.kvn.") ? 9 : (name.starts_with?("append.kvn.") ? 11 : 0)
+      next unless prefix > 0 && name.bytesize == prefix + 16
+      next unless name[prefix, 16].chars.all? { |c| c.ascii_number? || ('a' <= c && c <= 'f') }
+      File.delete(directory + "/" + name)
+    end
   end
 
   def open : Nil
     return unless @config.enabled("snapshot_enabled") || @config.enabled("aof_enabled")
     Dir.mkdir_p(@config["directory"], 0o700)
+    sweep
     if @config.enabled("aof_enabled") && File.exists?(@log)
-      verify(@log)
+      kept = verify(@log, torn: true)
+      size = File.size(@log)
+      if kept < size
+        # Appends would land after the partial record and hide every one of them.
+        File.truncate(@log, kept)
+        @repaired = size - kept
+      end
     else
       verify(@snapshot) if @config.enabled("snapshot_enabled") && File.exists?(@snapshot)
       save(true) if @config.enabled("aof_enabled")
@@ -163,6 +197,7 @@ pub class Journal
   end
 
   private def appender : IyiIO
+    raise "append only file is unusable after a failed write" if @torn
     file = @appender
     unless file
       file = File.open(@log, "a", 65536, 0o600)
@@ -173,21 +208,31 @@ pub class Journal
 
   private def append(data : String, sync : Bool) : Nil
     file = appender
+    @torn = true
     file.write(data)
     @buffered = true
     if sync
-      flush
+      drain
       barrier(file)
     end
+    @torn = false
   end
 
   private def settle(file : IyiIO) : Nil
     @buffered = true
     if @always
-      flush
+      drain
       barrier(file)
     end
     @pending = true if @everysec
+  end
+
+  private def drain : Nil
+    return unless @buffered
+    if file = @appender
+      file.flush
+      @buffered = false
+    end
   end
 
   private def put(at : Int32, text : String) : Int32
@@ -231,11 +276,10 @@ pub class Journal
 
   # Each pipeline flushes before its first acknowledgement leaves the server.
   def flush : Nil
-    return unless @buffered
-    if file = @appender
-      file.flush
-      @buffered = false
-    end
+    return if @torn || !@buffered
+    @torn = true
+    drain
+    @torn = false
   end
 
   def save(aof : Bool = false) : Nil
@@ -245,23 +289,33 @@ pub class Journal
     write(tmp, "w", record(image), true)
     close if aof
     File.rename(tmp, path)
+    @torn = false if aof
     @last_save = Time.utc.to_unix_ms // 1000 unless aof
   end
 
   def close : Nil
-    flush
+    if @torn
+      # Closing would write out what the buffer still holds of the torn record.
+      @appender = nil
+      @buffered = false
+      @pending = false
+      return
+    end
+    @torn = true
+    drain
     if file = @appender
       barrier(file) if @pending
       file.close
       @appender = nil
       @pending = false
     end
+    @torn = false
   end
 
   def tick(force : Bool = false) : Nil
     flush
     now = Time.utc.to_unix_ms
-    if @pending && (force || now - @last_sync >= 1000)
+    if @pending && !@torn && (force || now - @last_sync >= 1000)
       append("", true)
       @last_sync = now
       @pending = false
@@ -302,6 +356,7 @@ pub class Journal
     crc = CRC32.update(crc, value.to_unsafe, value.bytesize)
     crc = CRC32.update(crc, "\r\n".to_unsafe, 2)
     file = appender
+    @torn = true
     file.write(@scratch, header(lead - 64 + key.bytesize + tail - 128 + value.bytesize + 2, crc))
     file.write(@scratch + 64, lead - 64)
     file.write(key)
@@ -309,6 +364,7 @@ pub class Journal
     file.write(value)
     file.write("\r\n")
     settle(file)
+    @torn = false
     @offset += 1
   end
 
@@ -316,9 +372,11 @@ pub class Journal
     return if batch.empty?
     if @aof
       file = appender
+      @torn = true
       file.write(@scratch, header(batch.bytesize, CRC32.update(0_u32, batch.to_unsafe, batch.bytesize)))
       file.write(batch)
       settle(file)
+      @torn = false
     end
     @offset += 1
     return unless @shipping

@@ -1,6 +1,6 @@
 # Security
 
-Kovan is under development. No release has been certified for production workloads. Security fixes target main until the first stable release.
+Security fixes target main. No release has been certified for production workloads.
 
 Use [private vulnerability reporting](https://github.com/xRookieFight/kovan/security/advisories/new). Include the commit, platform, configuration with secrets removed, impact and a minimal reproduction. Keep sensitive material out of public issues. The maintainer will coordinate a fix and disclosure with the reporter.
 

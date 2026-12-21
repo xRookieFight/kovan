@@ -83,7 +83,9 @@ when "--help"
   puts "kovan [serve|ping|cli|benchmark|check-config|check-snapshot|check-aof]"
   puts "Options: --config PATH --bind HOST --port PORT --directory DIR"
   puts "Use kovan cli -- COMMAND [ARGS] to send a request."
-when "check-config" then puts "Configuration OK"
+when "check-config"
+  Server.load_tls(config)
+  puts "Configuration OK"
 when "check-snapshot", "check-aof"
   journal = Journal.new(config)
   journal.verify(config["directory"] + (mode == "check-aof" ? "/append.kvn" : "/dump.kvn"))
