@@ -1,6 +1,6 @@
 module tests/protocol_test
 
-import src/protocol::{Resp}
+import src/protocol::{Resp, Replies}
 
 input = ["SET", "x", "\0\r\n"]
 encoded = Resp.pack(input)
@@ -35,3 +35,35 @@ end
   raise "simple accepted #{other.inspect}" unless Resp.simple(other)[0] == 0
 end
 raise "leading zero length" unless Resp.simple("*2\r\n$3\r\nGET\r\n$01\r\na\r\n") == {1, "a", "", 21}
+
+# lengths count bytes, so multibyte and invalid UTF-8 must slice the same
+binary = ["SET", "\xFFk\xC3", "é\x00\xFE\r\n"]
+packed = Resp.pack(binary)
+twice = packed + packed
+frame = Resp.read(twice, packed.bytesize)
+raise "binary frame" unless frame.is_a?(Tuple) && frame[0] == binary && frame[1] == twice.bytesize
+binary.each_with_index do |arg, i|
+  raise "binary bytes" unless frame[0][i].bytesize == arg.bytesize
+end
+fast = Resp.simple(twice, packed.bytesize)
+raise "binary simple" unless fast == {2, binary[1], binary[2], twice.bytesize}
+fast = Resp.simple("é" + Resp.pack(["GET", "ü"]), 2)
+raise "binary simple offset" unless fast == {1, "ü", "", 2 + Resp.pack(["GET", "ü"]).bytesize}
+
+# every width boundary of counts and lengths, checked against the plain concatenation
+[[] of String, [""], ["a"], ["x" * 9, "y" * 10], ["\xFF\r\n" * 33, "é" * 50], Array.new(10) { |i| "z" * i }, Array.new(100) { |i| i.to_s }].each do |args|
+  bulks = args.map { |arg| "$#{arg.bytesize}\r\n#{arg}\r\n" }
+  raise "pack #{args.size}" unless Resp.pack(args) == "*#{args.size}\r\n" + bulks.join("")
+  raise "array #{args.size}" unless Resp.array(bulks) == "*#{args.size}\r\n" + bulks.join("")
+end
+nested = Resp.array([Resp.bulk("a"), Resp.integer(-12), Resp.null, "*0\r\n", Resp.pack(["b"])])
+raise "nested array" unless nested == "*5\r\n$1\r\na\r\n:-12\r\n$-1\r\n*0\r\n*1\r\n$1\r\nb\r\n"
+
+replies = Replies.new
+big = "é" * 1500
+replies << "+OK\r\n" << big << "\xFF"
+raise "replies grow" unless replies.bytesize == 5 + big.bytesize + 1 && String.new(replies.bytes) == "+OK\r\n" + big + "\xFF"
+replies.clear
+raise "replies clear" unless replies.bytesize == 0 && replies.bytes.size == 0
+replies << "x"
+raise "replies reuse" unless String.new(replies.bytes) == "x"

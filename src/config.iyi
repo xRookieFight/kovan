@@ -1,5 +1,6 @@
 module src/config
 
+import std/list::{List}
 import std/toml::{TOML}
 import std/text
 
@@ -40,7 +41,7 @@ pub class Config
       "tls_enabled" => "false", "cert" => "", "key" => "",
       "allow_replicaof" => "false", "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
       "metrics_enabled" => "false", "metrics_port" => "9121",
-      "log_level" => "info", "log_format" => "text",
+      "log_level" => "info", "log_format" => "text", "threads" => "1",
     }
     unless path.empty?
       doc = TOML.parse?(File.read(path))
@@ -64,6 +65,24 @@ pub class Config
     end
     @password = Program.env(@values["password_env"]) || ""
     validate
+  end
+
+  # Rebuilds a config from frozen, without reading the file or the environment again.
+  def initialize(copy : List(String))
+    i = 0
+    while i + 1 < copy.size
+      @values[copy[i]] = copy[i + 1]
+      i += 2
+    end
+    @password = copy[copy.size - 1]
+  end
+
+  # The resolved settings as a Share value, so the engine can be built inside its lock.
+  def frozen : List(String)
+    entries = [] of String
+    @values.each { |key, value| entries << key << value }
+    entries << @password
+    List.new(entries)
   end
 
   def [](key : String) : String
@@ -98,6 +117,7 @@ pub class Config
       raise "invalid #{key}" unless int(key) > 0 && int(key) <= 1000000
     end
     raise "too many databases" if int("databases") > 1024
+    raise "invalid threads" unless int("threads") > 0 && int("threads") <= 256
     ["snapshot_enabled", "aof_enabled", "protected_mode", "metrics_enabled", "tls_enabled", "allow_replicaof"].each do |key|
       raise "invalid #{key}" unless ["true", "false"].includes?(@values[key])
     end

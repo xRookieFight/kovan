@@ -4,6 +4,7 @@ port = 6379
 databases = 16
 max_connections = 10000
 timeout = 300
+threads = 1
 
 [memory]
 max_memory = "512mb"

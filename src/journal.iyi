@@ -1,7 +1,7 @@
-@[Unsafe("The durability barrier calls the platform file descriptor sync function")]
+@[Unsafe("The durability barrier calls the platform file descriptor sync function, and log records are framed in a raw scratch buffer")]
 module src/journal
 
-import src/store::{Entry, Store}
+import src/store::{Entry, MemoryUsage, Store}
 import src/protocol::{Resp}
 import src/config::{Config}
 import std/digest::{CRC32}
@@ -20,6 +20,7 @@ lib Sync
 end
 
 pub class Journal
+  getter memory = MemoryUsage.new
   getter stores : Array(Store)
   getter offset = 0_i64
   getter last_save = 0_i64
@@ -33,17 +34,21 @@ pub class Journal
   @log : String
   @backlog : Int64
   @aof : Bool
-  @fsync : String
+  @always : Bool
+  @everysec : Bool
   @shipping = false
   @appender : IyiIO? = nil
+  # Record header at 0, the frame of a string write at 64 and its tail at 128.
+  @scratch = Pointer(UInt8).malloc(192_u64)
 
   def initialize(@config : Config)
-    @stores = Array(Store).new(@config.int("databases")) { Store.new }
+    @stores = Array(Store).new(@config.int("databases")) { Store.new(@memory) }
     @snapshot = @config["directory"] + "/dump.kvn"
     @log = @config["directory"] + "/append.kvn"
     @backlog = @config.bytes("backlog_size")
     @aof = @config.enabled("aof_enabled")
-    @fsync = @config["aof_fsync"]
+    @always = @config["aof_fsync"] == "always"
+    @everysec = @config["aof_fsync"] == "everysec"
   end
 
   # False until the log or a replica needs the batches, so writes can skip serializing them.
@@ -78,7 +83,8 @@ pub class Journal
       raise "invalid storage frame" unless frame.is_a?(Tuple)
       row, pos = frame
       if row[0] == "RESET"
-        @stores = Array(Store).new(@config.int("databases")) { Store.new }
+        @memory = MemoryUsage.new
+        @stores = Array(Store).new(@config.int("databases")) { Store.new(@memory) }
         next
       end
       index = row[0].to_i?
@@ -156,18 +162,71 @@ pub class Journal
     end
   end
 
-  private def append(data : String, sync : Bool) : Nil
+  private def appender : IyiIO
     file = @appender
     unless file
-      file = File.open(@log, "a", 4096, 0o600)
+      file = File.open(@log, "a", 65536, 0o600)
       @appender = file
     end
+    file
+  end
+
+  private def append(data : String, sync : Bool) : Nil
+    file = appender
     file.write(data)
     @buffered = true
     if sync
       flush
       barrier(file)
     end
+  end
+
+  private def settle(file : IyiIO) : Nil
+    @buffered = true
+    if @always
+      flush
+      barrier(file)
+    end
+    @pending = true if @everysec
+  end
+
+  private def put(at : Int32, text : String) : Int32
+    (@scratch + at).copy_from(text.to_unsafe, text.bytesize)
+    at + text.bytesize
+  end
+
+  private def width(value : Int32) : Int32
+    n = 1
+    while value >= 10
+      value = value // 10
+      n += 1
+    end
+    n
+  end
+
+  private def put_number(at : Int32, value : Int32) : Int32
+    stop = at + width(value)
+    i = stop
+    while i > at
+      i -= 1
+      @scratch[i] = (48 + value % 10).to_u8
+      value = value // 10
+    end
+    stop
+  end
+
+  # Frames "KV1 <size> <crc as 8 lowercase hex digits>\r\n" at the start of the scratch buffer, as record does.
+  private def header(size : Int32, crc : UInt32) : Int32
+    at = put(0, "KV1 ")
+    at = put_number(at, size)
+    at = put(at, " ")
+    k = 0
+    while k < 8
+      nibble = ((crc >> (28 - 4 * k)) & 15_u32).to_i32
+      @scratch[at + k] = (nibble < 10 ? 48 + nibble : 87 + nibble).to_u8
+      k += 1
+    end
+    put(at + 8, "\r\n")
   end
 
   # Each pipeline flushes before its first acknowledgement leaves the server.
@@ -217,19 +276,49 @@ pub class Journal
       advance
       return
     end
-    db = index.to_s
-    batch = String.build(key.bytesize + value.bytesize + 80) do |buf|
-      buf << "*5\r\n$" << db.bytesize << "\r\n" << db << "\r\n$" << key.bytesize << "\r\n" << key
-      buf << "\r\n$6\r\nstring\r\n$1\r\n0\r\n$" << value.bytesize << "\r\n" << value << "\r\n"
+    if @shipping
+      db = index.to_s
+      batch = String.build(key.bytesize + value.bytesize + 80) do |buf|
+        buf << "*5\r\n$" << db.bytesize << "\r\n" << db << "\r\n$" << key.bytesize << "\r\n" << key
+        buf << "\r\n$6\r\nstring\r\n$1\r\n0\r\n$" << value.bytesize << "\r\n" << value << "\r\n"
+      end
+      commit(batch)
+      return
     end
-    commit(batch)
+    # Only the log reads it, so the batch goes to the file in pieces and is never built.
+    lead = put(64, "*5\r\n$")
+    lead = put_number(lead, width(index))
+    lead = put(lead, "\r\n")
+    lead = put_number(lead, index)
+    lead = put(lead, "\r\n$")
+    lead = put_number(lead, key.bytesize)
+    lead = put(lead, "\r\n")
+    tail = put(128, "\r\n$6\r\nstring\r\n$1\r\n0\r\n$")
+    tail = put_number(tail, value.bytesize)
+    tail = put(tail, "\r\n")
+    crc = CRC32.update(0_u32, @scratch + 64, lead - 64)
+    crc = CRC32.update(crc, key.to_unsafe, key.bytesize)
+    crc = CRC32.update(crc, @scratch + 128, tail - 128)
+    crc = CRC32.update(crc, value.to_unsafe, value.bytesize)
+    crc = CRC32.update(crc, "\r\n".to_unsafe, 2)
+    file = appender
+    file.write(@scratch, header(lead - 64 + key.bytesize + tail - 128 + value.bytesize + 2, crc))
+    file.write(@scratch + 64, lead - 64)
+    file.write(key)
+    file.write(@scratch + 128, tail - 128)
+    file.write(value)
+    file.write("\r\n")
+    settle(file)
+    @offset += 1
   end
 
   def commit(batch : String) : Nil
     return if batch.empty?
     if @aof
-      append(record(batch), @fsync == "always")
-      @pending = true if @fsync == "everysec"
+      file = appender
+      file.write(@scratch, header(batch.bytesize, CRC32.update(0_u32, batch.to_unsafe, batch.bytesize)))
+      file.write(batch)
+      settle(file)
     end
     @offset += 1
     return unless @shipping

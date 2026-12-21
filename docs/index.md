@@ -10,6 +10,8 @@ Copy kovan.example.toml to kovan.toml. Run kovan check-config --config kovan.tom
 
 The default limit is 512 MiB of estimated data. Reserve extra memory for the runtime, clients, replication backlog and snapshots. The default eviction policy approximates LRU. Set noeviction to reject writes at capacity. Keys are partitioned into 16 logical databases.
 
+Kovan defaults to one thread, which avoids lock contention on pipelined requests. The runtime starts workers on demand. To set the maximum number of workers, set threads in the server section, pass --threads or set KOVAN_THREADS. Each worker reads sockets, waits for large request bodies and writes replies for its connections. With multiple workers, requests are parsed and executed one batch at a time behind a single engine lock, so transactions, WATCH, multi key commands, publication order, the journal and replication offsets behave as on one thread. Use at most one thread per available core. Set 1 to keep connection work on a single worker.
+
 ## Security and monitoring
 
 Keep protected mode enabled. Set KOVAN_PASSWORD in the service environment. All authenticated clients share the same permissions. Keep the port on a private network. For TLS set tls_enabled to true and provide readable PEM files in cert and key. Verify the certificate with your client. Restrict the data directory to the service account.
@@ -18,7 +20,7 @@ Use INFO for server counters. Enable metrics to expose the local HTTP endpoint o
 
 ## Storage and recovery
 
-Sessions parse RESP requests and dispatch them to the command engine. The store tracks values and expiry times. The journal records mutations. Maintenance shares the server scheduler, so measure pauses with realistic data sizes.
+Sessions parse RESP requests and dispatch them to the command engine. The store tracks values and expiry times. The journal records mutations and is flushed before a batch of replies leaves the server. Maintenance takes the engine lock, so measure pauses with realistic data sizes.
 
 Snapshots default to 900 seconds. The append journal defaults to everysec, which can lose recent writes on a crash. Choose always for more frequent synchronization or no for operating system buffering. Stop writes, issue SAVE and stop the process before copying the entire data directory. Keep a separate backup.
 

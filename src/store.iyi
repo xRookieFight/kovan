@@ -25,8 +25,11 @@ pub class Entry
   getter kind : String
   property text : String
   property expires = 0_i64
-  property touched = 0_i64
   property cost = 0_i64
+  # Recency links, owned by the Store that holds the entry.
+  property older : Entry? = nil
+  property newer : Entry? = nil
+  property owner = ""
   # Strings are most entries, so the containers wait until something asks for them.
   @items : Array(String)? = nil
   @fields : Hash(String, String)? = nil
@@ -77,15 +80,29 @@ pub class Entry
   end
 end
 
+pub class MemoryUsage
+  property total = 0_i64
+end
+
 pub class Store
   getter data = {} of String => Entry
   getter dirty = {} of String => Bool
   getter used = 0_i64
   getter evicted = 0_i64
-  @clock = 0_i64
   # Only the latest deadline for each key is live.
   @expiring = {} of String => Int64
   @deadlines = Heap(Expiry).new
+  # Every entry in @data sits on this list, least recently used first.
+  @oldest : Entry? = nil
+  @newest : Entry? = nil
+
+  def initialize(@memory : MemoryUsage = MemoryUsage.new)
+  end
+
+  private def account(delta : Int64) : Nil
+    @used += delta
+    @memory.total += delta
+  end
 
   def get(key : String) : Entry?
     entry = @data[key]?
@@ -94,8 +111,10 @@ pub class Store
         drop(key)
         return nil
       end
-      @clock += 1
-      entry.touched = @clock
+      if entry.newer
+        unlink(entry)
+        link(entry)
+      end
     end
     entry
   end
@@ -103,7 +122,8 @@ pub class Store
   def drop(key : String) : Bool
     previous = @data.delete(key)
     return false unless previous
-    @used -= previous.cost
+    account(-previous.cost)
+    unlink(previous)
     untrack(key) unless @expiring.empty?
     @dirty[key] = true
     true
@@ -111,35 +131,42 @@ pub class Store
 
   def put(key : String, item : Entry) : Nil
     if old = @data[key]?
-      @used -= old.cost
+      account(-old.cost)
+      unlink(old)
     end
-    @clock += 1
-    item.touched = @clock
     item.cost = item.measure(key)
+    item.owner = key
+    link(item)
     @data[key] = item
-    @used += item.cost
+    account(item.cost)
     track(key, item.expires)
     @dirty[key] = true
   end
 
   # Plain SET without options: drops any TTL and reuses the string entry in place.
   def set_string(key : String, value : String, dirty : Bool = true) : Nil
-    @clock += 1
     old = @data[key]?
     if old && old.kind == "string"
-      @used -= old.cost
+      previous_cost = old.cost
       old.text = value
       old.expires = 0_i64
-      old.touched = @clock
       old.cost = old.measure(key)
-      @used += old.cost
+      account(old.cost - previous_cost)
+      if old.newer
+        unlink(old)
+        link(old)
+      end
     else
-      @used -= old.cost if old
+      if old
+        account(-old.cost)
+        unlink(old)
+      end
       item = Entry.new("string", value)
-      item.touched = @clock
       item.cost = item.measure(key)
+      item.owner = key
+      link(item)
       @data[key] = item
-      @used += item.cost
+      account(item.cost)
     end
     untrack(key) unless @expiring.empty?
     @dirty[key] = true if dirty
@@ -180,16 +207,30 @@ pub class Store
     @expiring.each { |key, at| @deadlines.push(Expiry.new(at, key)) }
   end
 
-  def evict : Nil
-    oldest = @clock + 1
-    victim = ""
-    @data.each do |key, item|
-      if item.touched < oldest
-        oldest = item.touched
-        victim = key
-      end
+  private def link(item : Entry) : Nil
+    item.newer = nil
+    item.older = @newest
+    if newest = @newest
+      newest.newer = item
+    else
+      @oldest = item
     end
-    @evicted += 1 if drop(victim)
+    @newest = item
+  end
+
+  # Only for entries currently in @data, an unlinked one would clear the ends.
+  private def unlink(item : Entry) : Nil
+    older = item.older
+    newer = item.newer
+    older ? (older.newer = newer) : (@oldest = newer)
+    newer ? (newer.older = older) : (@newest = older)
+    item.older = nil
+    item.newer = nil
+  end
+
+  def evict : Nil
+    victim = @oldest
+    @evicted += 1 if victim && drop(victim.owner)
   end
 
   def self.matches?(pattern : String, value : String) : Bool
@@ -485,8 +526,12 @@ pub class Store
     case cmd
     when "LLEN" then return Resp.integer(list.size)
     when "LPUSH", "RPUSH"
-      a[2, a.size - 2].each do |s|
-        cmd == "LPUSH" ? list.unshift(s) : list << s
+      values = a[2, a.size - 2]
+      if cmd == "LPUSH"
+        # one splice for the batch, unshift per value would move the whole list each time
+        list[0, 0] = values.reversed
+      else
+        list.concat(values)
       end
       put(a[1], value)
       return Resp.integer(list.size)
