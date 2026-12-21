@@ -10,7 +10,9 @@ pub class Replies
     size = @bytesize + value.bytesize
     if size > @storage.size
       capacity = @storage.size * 2
-      next_buffer = Bytes.new(size > capacity ? size : capacity)
+      # room past a big value, so the CRLF after it does not double the buffer again
+      capacity = size + 64 if capacity < size
+      next_buffer = Bytes.new(capacity)
       next_buffer.copy_from(bytes)
       @storage = next_buffer
     end
@@ -25,7 +27,8 @@ pub class Replies
 
   def clear : Nil
     @bytesize = 0
-    @storage = Bytes.new(1024) if @storage.size > 16384
+    # a batch stops past 64 KiB, so a buffer up to twice that is reused by the next one
+    @storage = Bytes.new(1024) if @storage.size > 131072
   end
 end
 
@@ -48,12 +51,23 @@ pub class Resp
     "-ERR #{s}\r\n"
   end
 
+  # array and pack size the reply exactly, so it is written once with no join or per element bulk strings
   def self.array(parts : Array(String)) : String
-    "*#{parts.size}\r\n" + parts.join("")
+    size = width(parts.size) + 3
+    parts.each { |part| size += part.bytesize }
+    String.build(size) do |io|
+      io << '*' << parts.size << "\r\n"
+      parts.each { |part| io << part }
+    end
   end
 
   def self.pack(args : Array(String)) : String
-    array(args.map { |arg| bulk(arg) })
+    size = width(args.size) + 3
+    args.each { |arg| size += width(arg.bytesize) + arg.bytesize + 5 }
+    String.build(size) do |io|
+      io << '*' << args.size << "\r\n"
+      args.each { |arg| io << '$' << arg.bytesize << "\r\n" << arg << "\r\n" }
+    end
   end
 
   # A complete frame returns its next byte offset. Nil needs more input.
@@ -109,14 +123,16 @@ pub class Resp
     end
     key = argument(data, offset + 13, offset)
     return none unless key
-    return {1, key[0], "", key[1]} if kind == 1
+    return {1, data[key[0], key[1] - key[0] - 2], "", key[1]} if kind == 1
+    # nothing is copied until the whole frame checks out, so a partial SET costs no key copy
     value = argument(data, key[1], offset)
     return none unless value
-    {2, key[0], value[0], value[1]}
+    {2, data[key[0], key[1] - key[0] - 2], data[value[0], value[1] - value[0] - 2], value[1]}
   end
 
   # One bulk string with a plain decimal length, under the same limits as read.
-  private def self.argument(data : String, pos : Int32, offset : Int32) : {String, Int32}?
+  # Answers where its bytes start and where the next argument starts.
+  private def self.argument(data : String, pos : Int32, offset : Int32) : {Int32, Int32}?
     return nil if pos >= data.bytesize || data.byte_at(pos) != 36
     i = pos + 1
     size = 0
@@ -131,7 +147,7 @@ pub class Resp
     return nil if size > 16777216 || start - offset + size > 33554432
     return nil if data.bytesize - start < size + 2
     return nil unless data.byte_at(start + size) == 13 && data.byte_at(start + size + 1) == 10
-    {data[start, size], start + size + 2}
+    {start, start + size + 2}
   end
 
   # Same answers as to_i? on the slice, surrounding whitespace included, without cutting it out.
@@ -160,6 +176,15 @@ pub class Resp
     n = -n if negative
     return nil if n > 2147483647 || n < -2147483648
     n.to_i32
+  end
+
+  private def self.width(n : Int32) : Int32
+    w = 1
+    while n >= 10
+      n = n // 10
+      w += 1
+    end
+    w
   end
 
   private def self.blank?(byte : UInt8) : Bool
