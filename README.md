@@ -7,7 +7,7 @@
 
 Kovan is an in memory data store written in [İyi](https://github.com/iyilang/iyi). It speaks RESP2 and supports strings, hashes, lists, sets, sorted sets, expiration, transactions and Pub/Sub. Use a Redis client in RESP2 mode.
 
-**Status**  Version 1.0.0 is under validation. Use disposable data while testing. Higher throughput than Redis is a goal. See the [benchmark method](benchmarks/README.md) for a reproducible comparison.
+See the [changelog](CHANGELOG.md) for version details and the [benchmark method](benchmarks/README.md) for reproducible comparisons with Redis.
 
 ## Run locally
 

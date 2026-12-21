@@ -82,6 +82,7 @@ jobs:
           pattern: binary-*
       - run: |
           bash scripts/package.sh packages
+          bash scripts/check-release.sh "v$(dist/kovan-linux-amd64 --version | cut -d' ' -f2)" dist/kovan-linux-amd64
           KOVAN_RELEASE_URL="file://$PWD/dist" bash scripts/install.sh "$RUNNER_TEMP/bin"
           "$RUNNER_TEMP/bin/kovan" --version
           printf x >> dist/kovan-linux-amd64
