@@ -246,14 +246,36 @@ class Kovan(unittest.TestCase):
         check = subprocess.run([BIN, "check-aof", "--directory", str(self.root)], capture_output=True)
         self.assertNotEqual(check.returncode, 0)
 
+    def test_storage_checks(self):
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("SET", "probe", "unique-marker"), b"OK")
+            self.assertEqual(c.call("SAVE"), b"OK")
+        for filename, command in [("dump.kvn", "check-snapshot"), ("append.kvn", "check-aof")]:
+            file = self.root / filename
+            check = [BIN, command, "--directory", str(self.root)]
+            subprocess.run(check, check=True, capture_output=True)
+            original = file.read_bytes()
+            self.assertIn(b"unique-marker", original)
+            file.write_bytes(original.replace(b"unique-marker", b"unique-broken"))
+            self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
+        blocked = self.root / "unwritable"
+        blocked.write_bytes(b"preserve")
+        result = subprocess.run([BIN, "--directory", str(blocked), "--port", str(port())],
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(blocked.read_bytes(), b"preserve")
+
     def test_replication(self):
-        with server(self.root / "one") as (primary, _):
+        with server(self.root / "one", "--backlog-size", "1kb") as (primary, _):
             source = self.client(primary)
             source.call("set", "key", "base")
             with server(self.root / "two", "--primary", "127.0.0.1", "--primary-port", str(primary)) as (number, _):
                 replica = self.client(number)
                 self.assertTrue(replica.call("set", "key", 0).startswith(b"-READONLY"))
-                for value in [b"base", b"next"]:
+                for value in [b"base", b"next", b"after reconnect"]:
+                    if value == b"after reconnect":
+                        source.call("set", "padding", b"x" * 4096)
                     source.call("set", "key", value)
                     for _ in range(60):
                         if replica.call("get", "key") == value:

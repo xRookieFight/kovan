@@ -1,0 +1,18 @@
+Intel Core i7 13620H, İyi 0.22.0, Kovan 53af48c
+python3 benchmarks/compare.py
+Redis server v=7.4.7 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=6f3400e93a969609
+Linux-7.3.6-200.fc44.x86_64-x86_64-with-glibc2.43 {'rounds': 3, 'clients': 50, 'requests': 100000, 'keys': 10000, 'server_cpu': '2', 'client_cpu': '4'}
+1 Redis {(1, 'SET'): (168067.22, 0.303), (1, 'GET'): (170068.03, 0.367), (32, 'SET'): (1515151.5, 1.247), (32, 'GET'): (1886792.5, 0.959)}
+1 Kovan {(1, 'SET'): (155521.0, 0.471), (1, 'GET'): (152439.02, 0.431), (32, 'SET'): (917431.19, 3.431), (32, 'GET'): (1086956.5, 3.127)}
+2 Kovan {(1, 'SET'): (119474.31, 0.743), (1, 'GET'): (110253.59, 0.831), (32, 'SET'): (781249.94, 4.095), (32, 'GET'): (840336.12, 4.807)}
+2 Redis {(1, 'SET'): (131578.95, 0.463), (1, 'GET'): (158227.84, 0.319), (32, 'SET'): (1428571.38, 1.479), (32, 'GET'): (1639344.25, 1.415)}
+3 Redis {(1, 'SET'): (153374.23, 0.327), (1, 'GET'): (163132.14, 0.303), (32, 'SET'): (1449275.38, 1.431), (32, 'GET'): (1538461.62, 1.511)}
+3 Kovan {(1, 'SET'): (148809.53, 0.495), (1, 'GET'): (156494.52, 0.399), (32, 'SET'): (952381.0, 3.199), (32, 'GET'): (970873.81, 3.679)}
+Redis (1, 'SET') median ops/s 153374 p99 ms 0.327
+Kovan (1, 'SET') median ops/s 148810 p99 ms 0.495
+Redis (1, 'GET') median ops/s 163132 p99 ms 0.319
+Kovan (1, 'GET') median ops/s 152439 p99 ms 0.431
+Redis (32, 'SET') median ops/s 1449275 p99 ms 1.431
+Kovan (32, 'SET') median ops/s 917431 p99 ms 3.431
+Redis (32, 'GET') median ops/s 1639344 p99 ms 1.415
+Kovan (32, 'GET') median ops/s 970874 p99 ms 3.679

@@ -36,3 +36,10 @@ partial = Resp.read(engine.command(b, ["PSYNC", id, offset]))
 raise "partial sync" unless partial.is_a?(Tuple)
 raise "backlog" unless partial[0][2] == Resp.pack(["0", "z", "string", "0", "9"]) + Resp.pack(["0", "y"])
 raise "offset with replicas" unless partial[0][1] == (offset.to_i64 + 2).to_s
+
+engine.command(a, ["SUBSCRIBE", "updates"])
+128.times do
+  raise "delivery" unless engine.command(b, ["PUBLISH", "updates", "value"]) == ":1\r\n"
+end
+raise "full queue" unless engine.command(b, ["PUBLISH", "updates", "extra"]) == ":0\r\n"
+raise "other clients blocked" unless engine.command(b, ["PING"]) == "+PONG\r\n"

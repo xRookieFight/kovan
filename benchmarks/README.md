@@ -1,5 +1,7 @@
 # Reproducing the comparison
 
+[Recorded Linux run](linux-53af48c.txt) on an Intel Core i7 13620H with Redis 7.4.7. Redis had higher median throughput and lower p99 latency in all four cases. These results cover one host and workload.
+
 Build with make release on Linux. Install redis-server, redis-benchmark, Python 3 and taskset. Use two available physical cores on an otherwise idle host.
 
 ```sh
