@@ -219,6 +219,20 @@ class Kovan(unittest.TestCase):
             self.assertEqual(c.call("GET", "last"), value)
             self.assertEqual(c.call("GET", "counter"), b"80")
 
+    def test_slow_reader_keeps_its_own_replies(self):
+        with server(self.root, "--threads", "1", "--aof-enabled", "false") as (number, _):
+            slow, fast = self.client(number), self.client(number)
+            value = bytes(range(256)) * 256
+            self.assertEqual(slow.call("SET", "slow", value), b"OK")
+            self.assertEqual(fast.call("SET", "fast", value[::-1]), b"OK")
+            slow.sock.sendall(frame("GET", "slow") * 96)
+            fast.sock.sendall(frame("GET", "fast") * 8)
+            for _ in range(8):
+                self.assertEqual(read(fast.stream), value[::-1])
+            for _ in range(96):
+                self.assertEqual(read(slow.stream), value)
+            self.assertEqual(slow.call("PING"), b"PONG")
+
     def test_large_fragmented_string(self):
         with server(self.root, "--aof-enabled", "false", "--snapshot-enabled", "false") as (number, _):
             c = self.client(number)

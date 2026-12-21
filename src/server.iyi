@@ -2,7 +2,7 @@ module src/server
 
 import src/config::{Config}
 import src/engine::{Engine}
-import src/protocol::{Resp}
+import src/protocol::{Resp, Replies}
 import std/mutex::{Mutex}
 import std/socket::{IyiSocket}
 import std/signal::{Signal}
@@ -200,6 +200,12 @@ pub class Server
     needed = 0
     pushing = false
     quit = false
+    # Only one scheduler and a plain socket let a batch go out straight from its buffer:
+    # TLS writes take a String and a Mutex block may capture only Share values.
+    plain = io.is_a?(IyiSocket) ? io : nil
+    local = engine.is_a?(LocalEngine) ? engine : nil
+    batch : Replies? = nil
+    peak = 0
     until quit || link.stopping? || io.closed?
       part = io.read(16384)
       break unless part.is_a?(String) && !part.empty?
@@ -222,7 +228,14 @@ pub class Server
       while pos < data.bytesize
         from = pos
         input = data
-        result = engine.get { |e| e.serve(id, input, from) }
+        sink = nil
+        if plain && local
+          held = batch ||= Replies.new
+          sink = held
+          result = local.get { |e| e.serve(id, input, from, held) }
+        else
+          result = engine.get { |e| e.serve(id, input, from) }
+        end
         return unless result.is_a?(Tuple)
         reply, pos, needed, flags = result
         if flags & Engine::PUSH != 0 && !pushing
@@ -230,11 +243,24 @@ pub class Server
           push_writer(g, io, messages)
         end
         return if io.closed?
-        return unless reply.empty? || io.write(reply).is_a?(Int32)
+        if plain && sink && sink.bytesize > 0
+          peak = sink.bytesize if sink.bytesize > peak
+          return unless plain.write(sink.bytes).is_a?(Int32)
+        else
+          return unless reply.empty? || io.write(reply).is_a?(Int32)
+        end
         quit = flags & Engine::QUIT != 0
         break if quit || needed > 0 || pos == from
       end
       data = pos >= data.bytesize ? "" : data[pos, data.bytesize - pos]
+      # A buffer that grew past a few KiB is dropped once the client goes quiet, so idle
+      # connections keep none, while a busy pipeline that answers within the grace keeps it.
+      if plain && peak > 4096 && !plain.closed? && !quit
+        if IyiSocket.await_readable(plain.fd, 50) != true
+          batch = nil
+          peak = 0
+        end
+      end
       if io.is_a?(IyiSocket) && !io.closed? && data.empty? && part.bytesize < 4096 && !quit && !link.stopping?
         ready = IyiSocket.await_readable(io.fd, IyiSocket.bound(io.read_timeout_ms))
         break unless ready == true && io.fd >= 0

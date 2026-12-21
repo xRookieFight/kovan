@@ -99,10 +99,20 @@ pub class Engine
   # and QUIT and PUSH bits. A pushing session's replies go to its channel here, under the
   # lock, so no message published after a reply can overtake it.
   def serve(id : Int64, data : String, pos : Int32) : {String, Int32, Int32, Int32}
+    replies = @replies
+    reply, pos, needed, flags = serve(id, data, pos, replies)
+    output = replies.bytesize > 0 ? String.new(replies.bytes) : reply
+    {output, pos, needed, flags}
+  end
+
+  # As serve, but a batch of several replies stays in replies for the caller to write, and the
+  # answered string holds a lone reply. Writing replies.bytes needs no copy, so replies has to
+  # belong to the caller's connection: another session's batch would overwrite a shared buffer
+  # while a write waits. It is emptied when this starts and when a pushing session's batch is sent.
+  def serve(id : Int64, data : String, pos : Int32, replies : Replies) : {String, Int32, Int32, Int32}
+    replies.clear
     c = @clients[id]?
     return {"", data.bytesize, 0, QUIT} unless c
-    replies = @replies
-    replies.clear
     first = ""
     needed = 0
     while pos < data.bytesize
@@ -148,10 +158,14 @@ pub class Engine
       break if c.quit || replies.bytesize >= 65536 || first.bytesize >= 65536
     end
     @journal.flush
-    output = replies.bytesize > 0 ? String.new(replies.bytes) : first
+    output = first
     flags = c.quit ? QUIT : 0
     if c.pushing
       flags |= PUSH
+      if replies.bytesize > 0
+        output = String.new(replies.bytes)
+        replies.clear
+      end
       unless output.empty?
         # A subscriber that leaves 128 batches unread is dropped, as Redis drops one over its output limit.
         if c.messages.send_ready?
