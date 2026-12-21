@@ -18,9 +18,11 @@ def execute(name, work, args):
     number = port()
     endpoint = ["--port", str(number), "--bind", "127.0.0.1"]
     if name == "Redis":
-        command = ["redis-server", *endpoint, "--appendonly", "no", "--save", "", "--dir", work]
+        command = ["redis-server", *endpoint, "--appendonly", "yes" if args.aof else "no",
+                   "--appendfsync", "everysec", "--save", "", "--dir", work]
     else:
-        command = [BIN, *endpoint, "--directory", work, "--aof-enabled", "false", "--snapshot-enabled", "false"]
+        command = [BIN, *endpoint, "--directory", work, "--aof-enabled", str(args.aof).lower(),
+                   "--aof-fsync", "everysec", "--snapshot-enabled", "false"]
     proc = subprocess.Popen(["taskset", "-c", args.server_cpu, *command], stdout=subprocess.DEVNULL)
     try:
         for _ in range(100):
@@ -33,12 +35,13 @@ def execute(name, work, args):
                 time.sleep(.02)
         else:
             raise TimeoutError(name)
-        assert client.call("PING") == b"PONG"
+        if client.call("PING") != b"PONG":
+            raise RuntimeError(f"{name} failed health check")
         base = ["taskset", "-c", args.client_cpu, "redis-benchmark", "-p", str(number),
-                "--csv", "-t", "set,get", "-c", str(args.clients), "-d", "64", "-r", str(args.keys)]
+                "--csv", "-t", "set,get", "-c", str(args.clients), "-d", str(args.value_bytes), "-r", str(args.keys)]
         subprocess.run(base + ["-n", "10000", "-P", "16"], check=True, stdout=subprocess.DEVNULL, timeout=45)
         measurements = {}
-        for depth in (1, 32):
+        for depth in args.depths:
             run = subprocess.run(base + ["-n", str(args.requests), "-P", str(depth)], timeout=120,
                                  check=True, text=True, stdout=subprocess.PIPE)
             rows = list(csv.DictReader(run.stdout.splitlines()))
@@ -46,7 +49,9 @@ def execute(name, work, args):
                 raise ValueError(run.stdout[:300])
             for row in rows:
                 measurements[depth, row["test"]] = (float(row["rps"]), float(row["p99_latency_ms"]))
-        assert client.call("DBSIZE") > 0
+            key = client.call("RANDOMKEY")
+            if not key or len(client.call("GET", key)) != args.value_bytes:
+                raise RuntimeError(f"{name} did not store the expected payload")
         client.close()
         return measurements
     finally:
@@ -65,9 +70,16 @@ def main():
     parser.add_argument("--clients", type=int, default=50)
     parser.add_argument("--requests", type=int, default=100000)
     parser.add_argument("--keys", type=int, default=10000)
+    parser.add_argument("--aof", action="store_true", help="enable everysec journaling on both servers")
+    parser.add_argument("--value-bytes", type=int, default=64)
+    parser.add_argument("--depths", type=int, nargs="+", default=[1, 32])
     parser.add_argument("--server-cpu", default="2")
     parser.add_argument("--client-cpu", default="4")
     args = parser.parse_args()
+    if min(args.rounds, args.clients, args.requests, args.keys, args.value_bytes, *args.depths) < 1:
+        parser.error("workload parameters must be positive")
+    if len(set(args.depths)) != len(args.depths):
+        parser.error("pipeline depths must be unique")
     print(subprocess.check_output(["redis-server", "--version"], text=True).strip())
     print(platform.platform(), vars(args), flush=True)
     samples = {"Redis": [], "Kovan": []}
