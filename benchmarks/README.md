@@ -5,12 +5,18 @@
 Build with make release on Linux. Install redis-server, redis-benchmark, Python 3 and taskset. Use two available physical cores on an otherwise idle host.
 
 ```sh
-python3 benchmarks/compare.py --server-cpu 2 --client-cpu 4 --rounds 3
+python3 benchmarks/compare.py --server-cpu 2 --client-cpu 4 --rounds 3 --requests 200000 --pipeline-requests 2000000
 python3 benchmarks/connections.py --clients 10000
 python3 benchmarks/run.py --soak 86400
 ```
 
-The comparison starts fresh local servers with persistence disabled, warms them up and alternates run order. Each workload issues 100000 requests from 50 clients using 64 byte values and a space of 10000 keys. Report SET and GET separately at pipeline depths 1 and 32. Compare requests per second alongside p99 latency. Record CPU model, OS, compiler, server versions and the exact commit.
+The comparison starts fresh local servers with persistence disabled, warms them up and rotates run order. Each server gets the same random seed for a given phase. The command above runs 50 clients with 64 byte values across 10000 keys. It issues 200000 requests per command at depth 1 and 2000000 at depth 32. Increase the request counts for short runs. Record CPU model, OS, compiler, server versions and the exact commit.
+
+The script verifies CPU affinity and server settings. After each depth it checks command counts, scans the key space with MGET, samples individual GET replies and compares the number of keys with DBSIZE and expected coverage. These checks run outside the timed interval. The client does not validate every timed reply. A failed round makes the script exit unsuccessfully. Medians use successful rounds only.
+
+Report SET and GET separately. The p99 from redis-benchmark measures time to the first read of a batch. It does not measure completion of all replies. Check the range across rounds and server RSS alongside throughput. A busy client can limit both servers.
+
+Use --aof to enable journal writes with everysec on both servers. For multiple workers, supply separate CPU lists with --server-cpu and --client-cpu, set --threads for Kovan and --io-threads for Redis. The script also runs plain Redis. Keep --client-threads at 1 for short tests. With several client threads, redis-benchmark 7.4.7 can include up to 250 ms of extra time at the end of each measurement.
 
 The connection test holds 10000 local TCP sessions open, verifies two PING replies per client and reports the server RSS on Linux. Raise the file descriptor limit above the client count before running it.
 
