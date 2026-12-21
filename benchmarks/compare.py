@@ -121,8 +121,6 @@ def verify_settings(name, client, pid, args):
         io = sum(n.startswith("io_thd_") for n in names)
         if io != int(want["io-threads"]) - 1:
             raise RuntimeError(f"{name} started {io} I/O threads, expected {int(want['io-threads']) - 1}")
-    elif len(names) < args.threads:
-        print(f"warning: Kovan has {len(names)} OS threads for --threads {args.threads}", flush=True)
     return {"cpus": sorted(affinity), "os_threads": len(names)}
 
 
