@@ -40,6 +40,21 @@ docker compose down
 
 Compose keeps the data volume when stopped. Store your password securely for subsequent runs.
 
+## Performance
+
+The latest [comparison](benchmarks/linux-98fd109.txt) ran Kovan 98fd109 against Redis 7.4.7 on an Intel Core i7 13620H running Linux 7.3.6, with 50 clients, 64 byte values, 10000 keys and three rounds. Other applications were running on the host.
+
+| Workload | Redis (ops/s) | Kovan (ops/s) | Redis p99 (ms) | Kovan p99 (ms) |
+|---|---:|---:|---:|---:|
+| SET, one command per request | 64,041 | 60,386 | 2.38 | 3.10 |
+| GET, one command per request | 59,630 | 68,166 | 2.64 | 2.22 |
+| SET, 32 commands per pipeline | 574,053 | 883,002 | 6.85 | 5.48 |
+| GET, 32 commands per pipeline | 609,384 | 908,678 | 6.54 | 5.57 |
+
+Kovan led on GET and on both pipelined workloads. Redis led on SET and used less resident memory, about 10.5 MiB against 20.6 MiB for Kovan. Ranges across the rounds overlap in three of the four workloads, so small gaps are within noise. The p99 column measures time to the first reply of a batch, not completion of every reply.
+
+The [earlier run](benchmarks/linux-53af48c.txt) and the [method](benchmarks/README.md) cover the environment and how to reproduce the comparison. These results cover one local host and workload.
+
 ## Compatibility
 
 The [command reference](docs/commands.md) covers the supported subset. Kovan uses its own storage and replication formats. Redis RDB, AOF, Cluster, ACLs and RESP3 are outside this release. Snapshot and journal work can pause requests. Test your workload and restore procedure before relying on persistence.
