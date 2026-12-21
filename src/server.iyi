@@ -31,6 +31,7 @@ pub class Server
 
   def run : Nil
     @engine.journal.open
+    defer @engine.journal.close
     listener = IyiSocket.listen(@config["bind"], @config.int("port"))
     metrics = @config.enabled("metrics_enabled") ? IyiSocket.listen("127.0.0.1", @config.int("metrics_port")) : nil
     log("Kovan ready on port #{listener.local_port}")

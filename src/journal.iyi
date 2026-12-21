@@ -31,12 +31,29 @@ pub class Journal
   @snapshot : String
   @log : String
   @backlog : Int64
+  @aof : Bool
+  @fsync : String
+  @shipping = false
+  @appender : IyiIO? = nil
 
   def initialize(@config : Config)
     @stores = Array(Store).new(@config.int("databases")) { Store.new }
     @snapshot = @config["directory"] + "/dump.kvn"
     @log = @config["directory"] + "/append.kvn"
     @backlog = @config.bytes("backlog_size")
+    @aof = @config.enabled("aof_enabled")
+    @fsync = @config["aof_fsync"]
+  end
+
+  # False until the log or a replica needs the batches, so writes can skip serializing them.
+  def recording? : Bool
+    @aof || @shipping
+  end
+
+  # Counts a batch nobody reads. A replica only learns our id from its first PSYNC,
+  # which turns shipping on, so the backlog never has to cover these offsets.
+  def advance : Nil
+    @offset += 1
   end
 
   def image : String
@@ -122,18 +139,31 @@ pub class Journal
     @last_save = Time.utc.to_unix_ms // 1000
   end
 
+  private def barrier(file : IyiIO) : Nil
+    {% if flag?(:win32) %}
+      raise "storage sync failed" if Sync.FlushFileBuffers(Pointer(Void).new(file.handle.to_u64)) == 0
+    {% else %}
+      raise "storage sync failed" if Sync.sync(file.fd) != 0
+    {% end %}
+  end
+
   private def write(path : String, mode : String, data : String, sync : Bool) : Nil
     File.open(path, mode, 4096, 0o600) do |file|
       file.write(data)
       file.flush
-      if sync
-        {% if flag?(:win32) %}
-          raise "storage sync failed" if Sync.FlushFileBuffers(Pointer(Void).new(file.handle.to_u64)) == 0
-        {% else %}
-          raise "storage sync failed" if Sync.sync(file.fd) != 0
-        {% end %}
-      end
+      barrier(file) if sync
     end
+  end
+
+  private def append(data : String, sync : Bool) : Nil
+    file = @appender
+    unless file
+      file = File.open(@log, "a", 4096, 0o600)
+      @appender = file
+    end
+    file.write(data)
+    file.flush
+    barrier(file) if sync
   end
 
   def save(aof : Bool = false) : Nil
@@ -141,14 +171,24 @@ pub class Journal
     path = aof ? @log : @snapshot
     tmp = path + "." + Random::Secure.hex(8)
     write(tmp, "w", record(image), true)
+    close if aof
     File.rename(tmp, path)
     @last_save = Time.utc.to_unix_ms // 1000 unless aof
+  end
+
+  def close : Nil
+    if file = @appender
+      barrier(file) if @pending
+      file.close
+      @appender = nil
+      @pending = false
+    end
   end
 
   def tick(force : Bool = false) : Nil
     now = Time.utc.to_unix_ms
     if @pending && (force || now - @last_sync >= 1000)
-      write(@log, "a", "", true)
+      append("", true)
       @last_sync = now
       @pending = false
     end
@@ -159,12 +199,12 @@ pub class Journal
 
   def commit(batch : String) : Nil
     return if batch.empty?
-    if @config.enabled("aof_enabled")
-      policy = @config["aof_fsync"]
-      write(@log, "a", record(batch), policy == "always")
-      @pending = true if policy == "everysec"
+    if @aof
+      append(record(batch), @fsync == "always")
+      @pending = true if @fsync == "everysec"
     end
     @offset += 1
+    return unless @shipping
     @history << batch
     @history_size += batch.bytesize
     while @history_size > @backlog
@@ -173,6 +213,7 @@ pub class Journal
   end
 
   def sync(id : String, since : Int64) : String
+    @shipping = true
     if id == @id && since >= @offset - @history.size && since <= @offset
       @history.last((@offset - since).to_i32).join("")
     else

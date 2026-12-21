@@ -8,24 +8,42 @@ import std/random::{Random}
 pub class Entry
   getter kind : String
   property text : String
-  property items = [] of String
-  getter fields = {} of String => String
   property expires = 0_i64
   property touched = 0_i64
   property cost = 0_i64
+  # Strings are most entries, so the containers wait until something asks for them.
+  @items : Array(String)? = nil
+  @fields : Hash(String, String)? = nil
 
   def initialize(@kind : String, @text : String = "")
+  end
+
+  def items : Array(String)
+    @items ||= [] of String
+  end
+
+  def items=(list : Array(String)) : Array(String)
+    @items = list
+  end
+
+  def fields : Hash(String, String)
+    @fields ||= {} of String => String
   end
 
   def dump : Array(String)
     row = [@kind, @expires.to_s]
     case @kind
     when "string" then row << @text
-    when "list"   then @items.each { |item| row << item }
+    when "list"
+      if list = @items
+        list.each { |item| row << item }
+      end
     else
-      @fields.each do |key, value|
-        row << key
-        row << value
+      if map = @fields
+        map.each do |key, value|
+          row << key
+          row << value
+        end
       end
     end
     row
@@ -33,8 +51,12 @@ pub class Entry
 
   def measure(key : String) : Int64
     bytes = 96_i64 + key.bytesize + @text.bytesize
-    @items.each { |item| bytes += item.bytesize + 16 }
-    @fields.each { |k, v| bytes += k.bytesize + v.bytesize + 32 }
+    if list = @items
+      list.each { |item| bytes += item.bytesize + 16 }
+    end
+    if map = @fields
+      map.each { |k, v| bytes += k.bytesize + v.bytesize + 32 }
+    end
     bytes
   end
 end
@@ -213,6 +235,10 @@ pub class Store
 
     key = a[1]
     item = get(key)
+    if cmd == "GET"
+      return Resp.null unless item
+      return item.kind == "string" ? Resp.bulk(item.text) : wrong
+    end
     case cmd
     when "TYPE" then return "+#{item ? item.kind : "none"}\r\n"
     when "RENAME", "RENAMENX"
@@ -261,9 +287,9 @@ pub class Store
 
     return wrong if item && item.kind != "string"
     case cmd
-    when "GET", "GETDEL"
+    when "GETDEL"
       return Resp.null unless item
-      drop(key) if cmd == "GETDEL"
+      drop(key)
       return Resp.bulk(item.text)
     when "STRLEN" then return Resp.integer(item ? item.text.bytesize : 0)
     when "APPEND"

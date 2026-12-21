@@ -9,6 +9,10 @@ encoded.bytesize.times do |i|
 end
 frame = Resp.read(encoded + encoded)
 raise "frame" unless frame.is_a?(Tuple) && frame[0] == input && frame[1] == encoded.bytesize
-["*0\r\n", "*1\r\n$-2\r\n", "*1\r\n$2\r\nabxx", "*99999999\r\n"].each do |bad|
+["*0\r\n", "*1\r\n$-2\r\n", "*1\r\n$2\r\nabxx", "*99999999\r\n", "*\r\n", "*1x\r\n", "*1\r\n$\r\n", "*1\r\n$99999999999\r\n"].each do |bad|
   raise "invalid frame accepted" unless Resp.read(bad) == false
 end
+signed = Resp.read("*+1\r\n$-0\r\n\r\n")
+raise "signed lengths" unless signed.is_a?(Tuple) && signed[0] == [""]
+huge = Resp.read("*1\r\n$3\r\nabc\r\n", internal: true)
+raise "internal frame" unless huge.is_a?(Tuple) && huge[0] == ["abc"]

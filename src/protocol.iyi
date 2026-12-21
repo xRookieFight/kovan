@@ -28,29 +28,61 @@ pub class Resp
   # A complete frame returns its next byte offset. Nil needs more input.
   def self.read(data : String, offset : Int32 = 0, internal : Bool = false) : {Array(String), Int32} | Nil | Bool
     return nil if offset >= data.bytesize
-    return false unless data[offset] == '*'
+    return false unless data.byte_at(offset) == 42
     stop = data.byte_index("\r\n", offset)
     return data.bytesize - offset > 12 ? false : nil unless stop
     return false if stop - offset > 12
-    count = data[offset + 1, stop - offset - 1].to_i?
+    count = digits(data, offset + 1, stop)
     return false unless count && count > 0 && (internal || count <= 65536)
     pos = stop + 2
-    args = [] of String
+    args = Array(String).new(count < 64 ? count : 64)
     count.times do
       return nil if pos >= data.bytesize
-      return false unless data[pos] == '$'
+      return false unless data.byte_at(pos) == 36
       last = data.byte_index("\r\n", pos)
       return data.bytesize - pos > 12 ? false : nil unless last
       return false if last - pos > 12
-      size = data[pos + 1, last - pos - 1].to_i?
+      size = digits(data, pos + 1, last)
       return false unless size && size >= 0 && (internal || size <= 16777216)
       pos = last + 2
       return false if !internal && pos - offset + size > 33554432
       return nil if data.bytesize - pos < size + 2
-      return false unless data[pos + size, 2] == "\r\n"
+      return false unless data.byte_at(pos + size) == 13 && data.byte_at(pos + size + 1) == 10
       args << data[pos, size]
       pos += size + 2
     end
     {args, pos}
+  end
+
+  # Same answers as to_i? on the slice, surrounding whitespace included, without cutting it out.
+  # Callers keep the slice under 12 bytes, so the Int64 cannot overflow.
+  private def self.digits(data : String, from : Int32, stop : Int32) : Int32?
+    i = from
+    while i < stop && blank?(data.byte_at(i))
+      i += 1
+    end
+    while stop > i && blank?(data.byte_at(stop - 1))
+      stop -= 1
+    end
+    negative = false
+    if i < stop && (data.byte_at(i) == 43 || data.byte_at(i) == 45)
+      negative = data.byte_at(i) == 45
+      i += 1
+    end
+    return nil if i >= stop
+    n = 0_i64
+    while i < stop
+      byte = data.byte_at(i)
+      return nil unless byte >= 48 && byte <= 57
+      n = n * 10 + (byte - 48).to_i64
+      i += 1
+    end
+    n = -n if negative
+    return nil if n > 2147483647 || n < -2147483648
+    n.to_i32
+  end
+
+  private def self.blank?(byte : UInt8) : Bool
+    byte == 32 || (byte >= 9 && byte <= 13)
   end
 end
