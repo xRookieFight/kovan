@@ -1,0 +1,52 @@
+name: Release
+on:
+  push:
+    tags: [v1.0.0]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+  security:
+    uses: ./.github/workflows/security.yml
+  container:
+    uses: ./.github/workflows/docker.yml
+  publish:
+    needs: [build, compatibility, security, container]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: packages
+          pattern: binary-*
+      - run: bash scripts/package.sh packages
+      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          path: .
+          output-file: dist/kovan.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: dist/*
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cosign sign-blob --yes --bundle dist/checksums.bundle dist/SHA256SUMS
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build -t "$image:1.0.0" -t "$image:latest" .
+          docker push "$image:1.0.0"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:1.0.0")
+          cosign sign --yes "$digest"
+          docker push "$image:latest"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "Kovan 1.0.0"
