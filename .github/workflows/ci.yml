@@ -32,6 +32,22 @@ jobs:
         if: runner.os == 'Windows'
       - shell: bash
         run: ./kovan check-config --config kovan.example.toml
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = 'kovan-windows-amd64.exe'
+          Copy-Item kovan.exe $name
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash
+          "$hash  $name" | Set-Content SHA256SUMS -Encoding ascii
+          $server = Start-Process python -ArgumentList '-m http.server 18763 --bind 127.0.0.1' -PassThru
+          try {
+            $env:KOVAN_RELEASE_URL = 'http://127.0.0.1:18763'
+            curl.exe -fsS --retry 5 --retry-connrefused "$env:KOVAN_RELEASE_URL/SHA256SUMS"
+            ./scripts/install.ps1 -Destination "$env:RUNNER_TEMP/bin"
+            & "$env:RUNNER_TEMP/bin/kovan.exe" --version
+          } finally {
+            Stop-Process -Id $server.Id
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: binary-${{ matrix.os }}
@@ -55,3 +71,20 @@ jobs:
         with:
           name: binary-linux-arm64
           path: kovan
+  packages:
+    needs: [native, arm]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: packages
+          pattern: binary-*
+      - run: |
+          bash scripts/package.sh packages
+          KOVAN_RELEASE_URL="file://$PWD/dist" bash scripts/install.sh "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/kovan" --version
+          printf x >> dist/kovan-linux-amd64
+          if KOVAN_RELEASE_URL="file://$PWD/dist" bash scripts/install.sh "$RUNNER_TEMP/bin"; then
+            exit 1
+          fi

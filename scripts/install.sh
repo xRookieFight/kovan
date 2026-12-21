@@ -9,14 +9,18 @@ esac
 dest=${1:-"$HOME/.local/bin"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-base=https://github.com/xRookieFight/kovan/releases/download/v1.0.0
+base=${KOVAN_RELEASE_URL:-https://github.com/xRookieFight/kovan/releases/download/v1.0.0}
 name=kovan-$platform
 for file in "$name" SHA256SUMS; do
   curl --retry 3 -fsSL "$base/$file" -o "$tmp/$file"
 done
 (
   cd "$tmp"
-  grep "  $name$" SHA256SUMS | shasum -a 256 -c -
+  if command -v sha256sum >/dev/null; then
+    grep "  $name$" SHA256SUMS | sha256sum -c -
+  else
+    grep "  $name$" SHA256SUMS | shasum -a 256 -c -
+  fi
 )
 mkdir -p "$dest"
 install -m755 "$tmp/$name" "$dest/kovan"
