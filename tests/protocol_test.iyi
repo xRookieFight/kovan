@@ -16,3 +16,22 @@ signed = Resp.read("*+1\r\n$-0\r\n\r\n")
 raise "signed lengths" unless signed.is_a?(Tuple) && signed[0] == [""]
 huge = Resp.read("*1\r\n$3\r\nabc\r\n", internal: true)
 raise "internal frame" unless huge.is_a?(Tuple) && huge[0] == ["abc"]
+
+get = Resp.pack(["get", "k\r\n"])
+set = Resp.pack(["SeT", "", "\0\r\nv"])
+pipeline = get + set + get
+fast = Resp.simple(pipeline)
+raise "simple get" unless fast == {1, "k\r\n", "", get.bytesize}
+fast = Resp.simple(pipeline, get.bytesize)
+raise "simple set" unless fast == {2, "", "\0\r\nv", get.bytesize + set.bytesize}
+fast = Resp.simple(pipeline, get.bytesize + set.bytesize)
+raise "simple offset" unless fast[0] == 1 && fast[3] == pipeline.bytesize
+set.bytesize.times do |i|
+  raise "premature simple frame" unless Resp.simple(set[0, i])[0] == 0
+end
+[Resp.pack(["GET", "a", "b"]), Resp.pack(["SET", "a"]), Resp.pack(["SET", "a", "b", "EX", "1"]), Resp.pack(["GEX", "a"]), Resp.pack(["G\x05T", "a"]),
+ "*2\r\n$3\r\nGET\r\n$+1\r\na\r\n", "*2\r\n$3\r\nGET\r\n$1 \r\na\r\n", "*2\r\n$3\r\nGET\r\n$1\r\nab\r\n", "*2\r\n$3\r\nGET\r\n$999999999\r\n",
+ "*2\r\n$3\r\nGET\r\n$16777217\r\n", "*2\r\n$03\r\nGET\r\n$1\r\na\r\n"].each do |other|
+  raise "simple accepted #{other.inspect}" unless Resp.simple(other)[0] == 0
+end
+raise "leading zero length" unless Resp.simple("*2\r\n$3\r\nGET\r\n$01\r\na\r\n") == {1, "a", "", 21}

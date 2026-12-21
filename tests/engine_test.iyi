@@ -38,8 +38,40 @@ raise "backlog" unless partial[0][2] == Resp.pack(["0", "z", "string", "0", "9"]
 raise "offset with replicas" unless partial[0][1] == (offset.to_i64 + 2).to_s
 
 engine.command(a, ["SUBSCRIBE", "updates"])
+raise "subscribed read" unless engine.fetch_string(a, "x").starts_with?("-ERR")
+raise "subscribed write" unless engine.store_string(a, "x", "4").starts_with?("-ERR")
 128.times do
   raise "delivery" unless engine.command(b, ["PUBLISH", "updates", "value"]) == ":1\r\n"
 end
 raise "full queue" unless engine.command(b, ["PUBLISH", "updates", "extra"]) == ":0\r\n"
 raise "other clients blocked" unless engine.command(b, ["PING"]) == "+PONG\r\n"
+
+fast = Engine.new(Config.new(["--aof-enabled", "false"]))
+one = fast.connect
+two = fast.connect
+one.auth = false
+raise "anonymous get" unless fast.fetch_string(one, "k").starts_with?("-NOAUTH")
+raise "anonymous set" unless fast.store_string(one, "k", "x").starts_with?("-NOAUTH")
+one.auth = true
+raise "unexpected write" unless fast.fetch_string(one, "k") == Resp.null
+fast.command(one, ["MULTI"])
+raise "queued set" unless fast.store_string(one, "k", "inside") == "+QUEUED\r\n"
+raise "queued get" unless fast.fetch_string(one, "k") == "+QUEUED\r\n"
+raise "isolation" unless fast.fetch_string(two, "k") == Resp.null
+raise "exec" unless fast.command(one, ["EXEC"]) == Resp.array(["+OK\r\n", Resp.bulk("inside")])
+fast.command(two, ["WATCH", "k"])
+fast.store_string(one, "k", "outside")
+fast.command(two, ["MULTI"])
+raise "watch fast write" unless fast.command(two, ["EXEC"]) == "*-1\r\n"
+fast.command(one, ["HSET", "hash", "field", "value"])
+raise "wrong type" unless fast.fetch_string(one, "hash").starts_with?("-WRONGTYPE")
+fast.store_string(one, "hash", "replaced")
+raise "replace" unless fast.fetch_string(one, "hash") == Resp.bulk("replaced")
+fast.command(one, ["SELECT", "12"])
+fast.journal.sync("?", -1_i64)
+offset2 = fast.journal.offset
+fast.store_string(one, "\0k", "\r\n")
+delta = fast.journal.sync(fast.journal.id, offset2)
+raise "journal encoding" unless delta == Resp.pack(["12", "\0k", "string", "0", "\r\n"])
+raise "dirty leak" unless fast.journal.stores[12].dirty.empty?
+raise "accounting" unless fast.commands == 18

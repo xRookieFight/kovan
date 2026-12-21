@@ -181,6 +181,40 @@ class Kovan(unittest.TestCase):
             self.assertTrue(read(c.stream).startswith(b"-ERR"))
             self.assertEqual(self.client(number).call("PING"), b"PONG")
 
+    def test_pipeline_replies(self):
+        with server(self.root, "--snapshot-enabled", "false") as (number, proc):
+            c = self.client(number)
+            key = b"bin\x00\r\n"
+            value = bytes(range(256)) * 17
+            pipeline = [("SET", key, value), ("GET", key), ("GET", "absent"), ("PING", "ok"),
+                        ("SET", key, "ignored", "NX"), ("gEt", key), ("INCR", "counter")]
+            c.sock.sendall(b"".join(frame(*command) for command in pipeline) * 80)
+            for i in range(80):
+                self.assertEqual([read(c.stream) for _ in pipeline],
+                                 [b"OK", value, None, b"ok", None, value, i + 1])
+            c.sock.sendall(frame("SET", "last", value) + frame("GET", "last") + b"*2\r\n$3\r\nGET\r\n$4\r\n")
+            self.assertEqual(read(c.stream), b"OK")
+            self.assertEqual(read(c.stream), value)
+            c.sock.sendall(b"last\r\n")
+            self.assertEqual(read(c.stream), value)
+            proc.kill()
+            proc.wait()
+        with server(self.root, "--snapshot-enabled", "false") as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("GET", "last"), value)
+            self.assertEqual(c.call("GET", "counter"), b"80")
+
+    def test_large_fragmented_string(self):
+        with server(self.root, "--aof-enabled", "false", "--snapshot-enabled", "false") as (number, _):
+            c = self.client(number)
+            value = bytes(range(256)) * 8192
+            c.sock.sendall(frame("PING") + frame("SET", "blob", value)[:256])
+            self.assertEqual(read(c.stream), b"PONG")
+            c.sock.sendall(frame("SET", "blob", value)[256:] + frame("GET", "blob") + frame("PING"))
+            self.assertEqual(read(c.stream), b"OK")
+            self.assertEqual(read(c.stream), value)
+            self.assertEqual(read(c.stream), b"PONG")
+
     def test_types(self):
         with server(self.root) as (number, _):
             c = self.client(number)

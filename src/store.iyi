@@ -4,6 +4,22 @@ import src/protocol::{Resp}
 import std/time::{Time}
 import std/text
 import std/random::{Random}
+import std/heap::{Heap}
+import std/traits::{Comparable}
+
+struct Expiry
+  getter at : Int64
+  getter key : String
+
+  def initialize(@at : Int64, @key : String)
+  end
+end
+
+impl Comparable for Expiry
+  def <=>(other : self) : Int32
+    at <=> other.at
+  end
+end
 
 pub class Entry
   getter kind : String
@@ -67,6 +83,9 @@ pub class Store
   getter used = 0_i64
   getter evicted = 0_i64
   @clock = 0_i64
+  # Only the latest deadline for each key is live.
+  @expiring = {} of String => Int64
+  @deadlines = Heap(Expiry).new
 
   def get(key : String) : Entry?
     entry = @data[key]?
@@ -85,6 +104,7 @@ pub class Store
     previous = @data.delete(key)
     return false unless previous
     @used -= previous.cost
+    untrack(key) unless @expiring.empty?
     @dirty[key] = true
     true
   end
@@ -98,15 +118,66 @@ pub class Store
     item.cost = item.measure(key)
     @data[key] = item
     @used += item.cost
+    track(key, item.expires)
     @dirty[key] = true
   end
 
-  def purge : Nil
-    now = Time.utc.to_unix_ms
-    @data.keys.each do |key|
-      item = @data[key]
-      drop(key) if item.expires != 0 && item.expires <= now
+  # Plain SET without options: drops any TTL and reuses the string entry in place.
+  def set_string(key : String, value : String, dirty : Bool = true) : Nil
+    @clock += 1
+    old = @data[key]?
+    if old && old.kind == "string"
+      @used -= old.cost
+      old.text = value
+      old.expires = 0_i64
+      old.touched = @clock
+      old.cost = old.measure(key)
+      @used += old.cost
+    else
+      @used -= old.cost if old
+      item = Entry.new("string", value)
+      item.touched = @clock
+      item.cost = item.measure(key)
+      @data[key] = item
+      @used += item.cost
     end
+    untrack(key) unless @expiring.empty?
+    @dirty[key] = true if dirty
+  end
+
+  def purge : Nil
+    return if @expiring.empty?
+    now = Time.utc.to_unix_ms
+    while !@deadlines.empty? && @deadlines.peek.at <= now
+      due = @deadlines.pop
+      drop(due.key) if @expiring[due.key]? == due.at
+    end
+  end
+
+  private def track(key : String, deadline : Int64) : Nil
+    if deadline == 0
+      untrack(key) unless @expiring.empty?
+      return
+    end
+    return if @expiring[key]? == deadline
+    @expiring[key] = deadline
+    @deadlines.push(Expiry.new(deadline, key))
+    compact
+  end
+
+  private def untrack(key : String) : Nil
+    return unless @expiring.delete(key)
+    if @expiring.empty?
+      @deadlines = Heap(Expiry).new
+    else
+      compact
+    end
+  end
+
+  private def compact : Nil
+    return if @deadlines.size <= 2 * @expiring.size + 64
+    @deadlines = Heap(Expiry).new
+    @expiring.each { |key, at| @deadlines.push(Expiry.new(at, key)) }
   end
 
   def evict : Nil

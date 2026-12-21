@@ -1,7 +1,7 @@
 module src/engine
 
 import src/config::{Config}
-import src/protocol::{Resp}
+import src/protocol::{Resp, Replies}
 import src/registry::{Registry}
 import src/store::{Store}
 import src/journal::{Journal}
@@ -52,6 +52,7 @@ pub class Engine
   property upstream_id = "?"
   property upstream_offset = -1_i64
   @registry = Registry.new
+  @bulk_headers = Array(String).new(1024) { |n| "$#{n}\r\n" }
   @limit : Int64
   @policy : String
   @watching = {} of Int64 => Session
@@ -124,6 +125,46 @@ pub class Engine
       @rewrite_requested = false
     end
     @journal.tick
+  end
+
+  private def ordinary?(c : Session) : Bool
+    c.auth && !c.multi && c.channels.empty? && c.patterns.empty?
+  end
+
+  def fetch_string(c : Session, key : String, batch : Replies? = nil) : String
+    return command(c, ["GET", key]) unless ordinary?(c)
+    @commands += 1
+    db = @journal.stores[c.db]
+    item = db.get(key)
+    if item
+      return db.wrong unless item.kind == "string"
+      value = item.text
+      header = @bulk_headers[value.bytesize]? || "$#{value.bytesize}\r\n"
+      if batch
+        batch << header << value << "\r\n"
+        return ""
+      end
+      return header + value + "\r\n"
+    end
+    finish unless db.dirty.empty?
+    Resp.null
+  end
+
+  def store_string(c : Session, key : String, value : String) : String
+    unless ordinary?(c) && @primary.empty? && @policy == "allkeys-lru" && @watching.empty?
+      return command(c, ["SET", key, value])
+    end
+    @commands += 1
+    db = @journal.stores[c.db]
+    db.set_string(key, value, dirty: false)
+    if used > @limit
+      db.dirty[key] = true
+      evict
+      finish
+    else
+      @journal.commit_string(c.db, key, value)
+    end
+    "+OK\r\n"
   end
 
   def command(c : Session, a : Array(String)) : String
@@ -342,13 +383,16 @@ pub class Engine
       end
     end
     reply = db.execute(a)
-    if write && @policy == "allkeys-lru"
-      while used > @limit
-        victim = @journal.stores.sorted_by { |store| store.used }.last
-        victim.evict
-      end
-    end
+    evict if write && @policy == "allkeys-lru"
     reply
+  end
+
+  private def evict : Nil
+    while used > @limit
+      victim = @journal.stores[0]
+      @journal.stores.each { |db| victim = db if db.used >= victim.used }
+      victim.evict
+    end
   end
 
   private def shrinks?(cmd : String) : Bool

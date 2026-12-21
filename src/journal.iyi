@@ -27,6 +27,7 @@ pub class Journal
   @history = [] of String
   @history_size = 0_i64
   @pending = false
+  @buffered = false
   @last_sync = 0_i64
   @snapshot : String
   @log : String
@@ -162,8 +163,20 @@ pub class Journal
       @appender = file
     end
     file.write(data)
-    file.flush
-    barrier(file) if sync
+    @buffered = true
+    if sync
+      flush
+      barrier(file)
+    end
+  end
+
+  # Each pipeline flushes before its first acknowledgement leaves the server.
+  def flush : Nil
+    return unless @buffered
+    if file = @appender
+      file.flush
+      @buffered = false
+    end
   end
 
   def save(aof : Bool = false) : Nil
@@ -177,6 +190,7 @@ pub class Journal
   end
 
   def close : Nil
+    flush
     if file = @appender
       barrier(file) if @pending
       file.close
@@ -186,6 +200,7 @@ pub class Journal
   end
 
   def tick(force : Bool = false) : Nil
+    flush
     now = Time.utc.to_unix_ms
     if @pending && (force || now - @last_sync >= 1000)
       append("", true)
@@ -195,6 +210,19 @@ pub class Journal
     if @config.enabled("snapshot_enabled") && (force || now // 1000 - @last_save >= @config.int("snapshot_interval"))
       save
     end
+  end
+
+  def commit_string(index : Int32, key : String, value : String) : Nil
+    unless recording?
+      advance
+      return
+    end
+    db = index.to_s
+    batch = String.build(key.bytesize + value.bytesize + 80) do |buf|
+      buf << "*5\r\n$" << db.bytesize << "\r\n" << db << "\r\n$" << key.bytesize << "\r\n" << key
+      buf << "\r\n$6\r\nstring\r\n$1\r\n0\r\n$" << value.bytesize << "\r\n" << value << "\r\n"
+    end
+    commit(batch)
   end
 
   def commit(batch : String) : Nil

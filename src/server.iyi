@@ -2,7 +2,7 @@ module src/server
 
 import src/config::{Config}
 import src/engine::{Engine, Session}
-import src/protocol::{Resp}
+import src/protocol::{Resp, Replies}
 import std/socket::{IyiSocket}
 import std/signal::{Signal}
 import std/tls::{TlsServer, TlsServerConfig, TlsClient}
@@ -110,67 +110,112 @@ pub class Server
 
   private def exchange(io : IyiSocket | TlsServer, c : Session) : Nil
     group do |g|
-      g.spawn do
-        loop do
-          reply = c.messages.receive
-          break unless reply.is_a?(String)
-          break unless io.write(reply).is_a?(Int32)
-        end
-        io.close
-        0
-      end
-      read_requests(io, c)
+      read_requests(io, c, g)
       @engine.disconnect(c)
     end
   end
 
-  private def read_requests(io : IyiSocket | TlsServer, c : Session) : Nil
+  private def push_writer(g : IyiGroup, io : IyiSocket | TlsServer, c : Session) : Nil
+    g.spawn do
+      loop do
+        reply = c.messages.receive
+        break unless reply.is_a?(String)
+        break unless io.write(reply).is_a?(Int32)
+      end
+      io.close
+      0
+    end
+  end
+
+  private def read_requests(io : IyiSocket | TlsServer, c : Session, g : IyiGroup) : Nil
     data = ""
+    partial = Resp.new
+    replies = Replies.new
     queued = false
     until @engine.stopping || c.quit
       part = io.read(16384)
       break unless part.is_a?(String) && !part.empty?
-      data = data.empty? ? part : data + part
+      if partial.needed > data.bytesize + part.bytesize
+        # Once the bulk length is known, collect the body without reparsing its prefix.
+        body = String::Builder.new(32768)
+        body << data << part
+        while body.bytesize < partial.needed
+          chunk = io.read(16384)
+          return unless chunk.is_a?(String) && !chunk.empty?
+          body << chunk
+        end
+        data = body.to_s
+      else
+        data = data.empty? ? part : data + part
+      end
+      partial.needed = 0
       pos = 0
       first = ""
-      batch = nil
-      bytes = 0
       while pos < data.bytesize
-        frame = Resp.read(data, pos)
-        break if frame.nil?
-        if frame.is_a?(Bool)
-          reply = Resp.error("Protocol error")
-          c.quit = true
-          pos = data.bytesize
+        kind, key, value, after = Resp.simple(data, pos)
+        if kind == 1
+          unless first.empty?
+            replies << first
+            first = ""
+          end
+          reply = @engine.fetch_string(c, key, replies)
+          pos = after
+        elsif kind == 2
+          reply = @engine.store_string(c, key, value)
+          pos = after
         else
-          args, pos = frame
-          reply = @engine.command(c, args)
-          queued = true if c.channels.size > 0 || c.patterns.size > 0
+          frame = Resp.read(data, pos, partial: partial)
+          break if frame.nil?
+          if frame.is_a?(Bool)
+            reply = Resp.error("Protocol error")
+            c.quit = true
+            pos = data.bytesize
+          else
+            args, pos = frame
+            reply = @engine.command(c, args)
+            if !queued && (c.channels.size > 0 || c.patterns.size > 0)
+              queued = true
+              push_writer(g, io, c)
+            end
+          end
         end
-        if first.empty?
-          first = reply
-        else
-          batch ||= [first]
-          batch << reply
+        unless reply.empty?
+          if first.empty? && replies.bytesize == 0
+            first = reply
+          else
+            unless first.empty?
+              replies << first
+              first = ""
+            end
+            replies << reply
+          end
         end
-        bytes += reply.bytesize
-        if pos == data.bytesize || c.quit || bytes >= 65536
-          return unless respond(io, c, queued, batch ? batch.join("") : first)
+        if replies.bytesize >= 65536 || first.bytesize >= 65536
+          return unless respond(io, c, queued, first, replies)
           first = ""
-          batch = nil
-          bytes = 0
+          replies.clear
         end
         break if c.quit
       end
-      unless first.empty?
-        return unless respond(io, c, queued, batch ? batch.join("") : first)
+      if replies.bytesize > 0 || !first.empty?
+        return unless respond(io, c, queued, first, replies)
+        replies.clear
       end
       data = pos == data.bytesize ? "" : data[pos, data.bytesize - pos]
+      if io.is_a?(IyiSocket) && data.empty? && part.bytesize < 4096 && !c.quit && !@engine.stopping
+        ready = IyiSocket.await_readable(io.fd, IyiSocket.bound(io.read_timeout_ms))
+        break unless ready == true && io.fd >= 0
+      end
     end
   end
 
   # After a subscription, push messages and replies share one ordered writer.
-  private def respond(io : IyiSocket | TlsServer, c : Session, queued : Bool, output : String) : Bool
+  private def respond(io : IyiSocket | TlsServer, c : Session, queued : Bool, first : String, replies : Replies) : Bool
+    @engine.journal.flush
+    if !queued && io.is_a?(IyiSocket) && replies.bytesize > 0
+      return io.write(replies.bytes).is_a?(Int32)
+    end
+    output = replies.bytesize > 0 ? String.new(replies.bytes) : first
     if queued
       c.messages.send(output).nil?
     else

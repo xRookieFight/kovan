@@ -1,6 +1,6 @@
 module tests/store_test
 
-import src/store::{Store}
+import src/store::{Store, Entry}
 
 db = Store.new
 raise "SET" unless db.execute(["SET", "x", "1"]) == "+OK\r\n"
@@ -19,3 +19,56 @@ raise "dump" unless db.data["h"].dump == ["hash", "0", "f", "vv"]
 raise "wrong type" unless db.execute(["HGET", "s", "f"]).starts_with?("-WRONGTYPE")
 db.execute(["DEL", "s", "l", "h"])
 raise "freed" unless db.used == 0
+
+db.dirty.clear
+db.set_string("k", "abc")
+raise "set_string cost" unless db.used == 96 + 1 + 3
+raise "set_string dirty" unless db.dirty["k"]?
+first = db.data["k"]
+db.set_string("k", "hello")
+raise "set_string reuse" unless first.text == "hello"
+raise "set_string overwrite" unless db.used == 96 + 1 + 5 && db.execute(["GET", "k"]) == "$5\r\nhello\r\n"
+db.execute(["EXPIRE", "k", "100"])
+db.set_string("k", "x")
+raise "set_string clears ttl" unless db.execute(["TTL", "k"]) == ":-1\r\n"
+db.execute(["RPUSH", "k2", "a"])
+db.set_string("k2", "v")
+raise "set_string replaces type" unless db.execute(["TYPE", "k2"]) == "+string\r\n" && db.used == 98 + 99
+db.execute(["FLUSHDB"])
+raise "flushed" unless db.used == 0 && db.data.empty?
+
+db.execute(["SET", "a", "1", "PX", "100000"])
+db.execute(["SET", "b", "2"])
+stale = Entry.new("string", "3")
+stale.expires = 1_i64
+db.put("c", stale)
+db.purge
+raise "purge expired" unless db.data["c"]?.nil? && db.data.size == 2
+raise "purge accounting" unless db.used == 98 + 98
+db.execute(["RENAME", "a", "r"])
+raise "rename keeps ttl" unless db.data["r"].expires > 0
+db.execute(["PERSIST", "r"])
+db.execute(["PEXPIRE", "b", "100000"])
+db.execute(["SET", "b", "4"])
+db.purge
+raise "persist and overwrite" unless db.execute(["DBSIZE"]) == ":2\r\n" && db.execute(["TTL", "b"]) == ":-1\r\n"
+500.times do |i|
+  db.execute(["PEXPIRE", "r", (100000 + i).to_s])
+end
+late = Entry.new("string", "5")
+late.expires = 2_i64
+db.put("d", late)
+raise "many reexpires" unless db.execute(["DBSIZE"]) == ":2\r\n" && db.data["r"]?
+db.execute(["DEL", "r"])
+gone = Entry.new("string", "6")
+gone.expires = 3_i64
+db.put("e", gone)
+db.purge
+raise "index after delete" unless db.execute(["KEYS", "*"]) == "*1\r\n$1\r\nb\r\n"
+evict = Store.new
+evict.set_string("old", "1")
+evict.execute(["SET", "new", "2", "EX", "100"])
+evict.evict
+raise "evict lru" unless evict.data.keys == ["new"] && evict.evicted == 1 && evict.used == 96 + 3 + 1
+evict.purge
+raise "evict keeps index" unless evict.data["new"].expires > 0
