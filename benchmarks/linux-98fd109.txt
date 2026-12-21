@@ -1,0 +1,28 @@
+Intel Core i7 13620H, iyi 0.22.0, Kovan 98fd109, Linux release build
+Binary SHA256 4dbd5cdb0465369f6dd025349a7410e23178a1cb2590dd45a68d1f2ecfde9284
+Shared desktop with other applications running. The local binary path is abbreviated.
+python3 benchmarks/compare.py --rounds 3 --requests 200000 --pipeline-requests 2000000
+Redis server v=7.4.7 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=6f3400e93a969609
+redis-benchmark 7.4.7
+kovan ./kovan
+Linux-7.3.6-200.fc44.x86_64-x86_64-with-glibc2.43 {'rounds': 3, 'clients': 50, 'requests': 200000, 'keys': 10000, 'aof': False, 'value_bytes': 64, 'depths': [1, 32], 'server_cpu': '2', 'client_cpu': '4', 'client_threads': 1, 'pipeline_requests': 2000000, 'threads': 1, 'io_threads': 1}
+1 Redis {(1, 'SET'): (74128.98, 2.119), (1, 'GET'): (55679.29, 3.599), (32, 'SET'): (444247.03, 8.943), (32, 'GET'): (609384.5, 8.087)}
+1 Redis meta {'order': 1, 'pid': 511814, 'cpus': [2], 'os_threads': 6, 1: {'seconds': 6.33, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 7.84, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 10724}
+1 Kovan {(1, 'SET'): (53806.83, 4.511), (1, 'GET'): (76511.09, 0.911), (32, 'SET'): (883002.19, 5.479), (32, 'GET'): (908677.88, 5.567)}
+1 Kovan meta {'order': 2, 'pid': 512893, 'cpus': [2], 'os_threads': 1, 1: {'seconds': 6.43, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 4.51, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 21392}
+2 Kovan {(1, 'SET'): (65530.8, 1.231), (1, 'GET'): (53120.85, 3.127), (32, 'SET'): (794596.75, 6.343), (32, 'GET'): (485908.62, 9.487)}
+2 Kovan meta {'order': 1, 'pid': 513399, 'cpus': [2], 'os_threads': 1, 1: {'seconds': 6.87, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 6.71, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 21072}
+2 Redis {(1, 'SET'): (64040.99, 2.415), (1, 'GET'): (60864.27, 2.639), (32, 'SET'): (574052.81, 6.847), (32, 'GET'): (595415.31, 6.079)}
+2 Redis meta {'order': 2, 'pid': 515449, 'cpus': [2], 'os_threads': 6, 1: {'seconds': 6.46, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 6.9, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 10788}
+3 Redis {(1, 'SET'): (61633.29, 2.383), (1, 'GET'): (59630.29, 2.455), (32, 'SET'): (579038.81, 5.983), (32, 'GET'): (614817.06, 6.543)}
+3 Redis meta {'order': 1, 'pid': 516443, 'cpus': [2], 'os_threads': 6, 1: {'seconds': 6.7, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 6.76, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 10764}
+3 Kovan {(1, 'SET'): (60386.47, 3.095), (1, 'GET'): (68166.33, 2.223), (32, 'SET'): (997506.19, 4.807), (32, 'GET'): (983284.19, 4.655)}
+3 Kovan meta {'order': 2, 'pid': 517880, 'cpus': [2], 'os_threads': 1, 1: {'seconds': 6.33, 'commands': 400003, 'keys': 10000, 'expected_keys': 10000}, 32: {'seconds': 4.09, 'commands': 4000003, 'keys': 10000, 'expected_keys': 10000}, 'rss_kb': 20756}
+Redis (1, 'SET') median ops/s 64041 p99 first read ms 2.383 rounds 3/3 range 61633 74129
+Kovan (1, 'SET') median ops/s 60386 p99 first read ms 3.095 rounds 3/3 range 53807 65531
+Redis (1, 'GET') median ops/s 59630 p99 first read ms 2.639 rounds 3/3 range 55679 60864
+Kovan (1, 'GET') median ops/s 68166 p99 first read ms 2.223 rounds 3/3 range 53121 76511
+Redis (32, 'SET') median ops/s 574053 p99 first read ms 6.847 rounds 3/3 range 444247 579039
+Kovan (32, 'SET') median ops/s 883002 p99 first read ms 5.479 rounds 3/3 range 794597 997506
+Redis (32, 'GET') median ops/s 609384 p99 first read ms 6.543 rounds 3/3 range 595415 614817
+Kovan (32, 'GET') median ops/s 908678 p99 first read ms 5.567 rounds 3/3 range 485909 983284
