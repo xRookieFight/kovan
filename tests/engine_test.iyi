@@ -45,6 +45,12 @@ raise "subscribed write" unless engine.store_string(a, "x", "4").starts_with?("-
 end
 raise "full queue" unless engine.command(b, ["PUBLISH", "updates", "extra"]) == ":0\r\n"
 raise "other clients blocked" unless engine.command(b, ["PING"]) == "+PONG\r\n"
+raise "slow subscriber" unless engine.serve(a.id, Resp.pack(["PING"]), 0) == {"", 14, 0, Engine::QUIT | Engine::PUSH}
+
+batch = Resp.pack(["SET", "p", "1"]) + Resp.pack(["GET", "p"]) + "*2\r\n$3\r\nGET\r\n$100\r\np"
+served = engine.serve(b.id, batch, 0)
+raise "batch" unless served == {"+OK\r\n$1\r\n1\r\n", batch.bytesize - 20, 121, 0}
+raise "missing session" unless engine.serve(-1_i64, batch, 0)[3] == Engine::QUIT
 
 fast = Engine.new(Config.new(["--aof-enabled", "false"]))
 one = fast.connect

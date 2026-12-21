@@ -117,7 +117,7 @@ class Kovan(unittest.TestCase):
         self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         command += ["--port", "6382"]
         self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
-        for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"]]:
+        for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"], ["--threads", "0"]]:
             self.assertNotEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0)
         path.write_text("[server")
         self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
@@ -256,12 +256,114 @@ class Kovan(unittest.TestCase):
             c.call("GET", "counter")
             self.assertEqual(c.call("EXEC"), [1201, b"1201"])
 
+    def test_parallel_pipelines(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            def worker(n):
+                client = Client(number)
+                try:
+                    client.sock.sendall(b"".join(frame("SET", f"k{n}:{i}", f"v{n}:{i}") + frame("GET", f"k{n}:{i}") +
+                                                 frame("INCR", "shared") for i in range(200)))
+                    return n, [read(client.stream) for _ in range(600)]
+                finally:
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(32) as pool:
+                results = list(pool.map(worker, range(64)))
+            counts = []
+            for n, replies in results:
+                for i in range(200):
+                    self.assertEqual(replies[3 * i:3 * i + 2], [b"OK", f"v{n}:{i}".encode()])
+                    counts.append(replies[3 * i + 2])
+            self.assertEqual(sorted(counts), list(range(1, 64 * 200 + 1)))
+            self.assertEqual(self.client(number).call("DBSIZE"), 64 * 200 + 1)
+
+    def test_parallel_transactions(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            def writer(_):
+                client = Client(number)
+                try:
+                    client.sock.sendall((frame("MULTI") + frame("INCR", "a") + frame("INCR", "b") + frame("EXEC")) * 100)
+                    replies = [read(client.stream) for _ in range(400)]
+                    return [replies[i] for i in range(3, 400, 4)]
+                finally:
+                    client.close()
+            def reader(_):
+                client = Client(number)
+                try:
+                    return [client.call("MGET", "a", "b") for _ in range(200)]
+                finally:
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(12) as pool:
+                writes = [pool.submit(writer, n) for n in range(8)]
+                reads = [pool.submit(reader, n) for n in range(4)]
+                for task in writes:
+                    for a, b in task.result():
+                        self.assertEqual(a, b)
+                for task in reads:
+                    for a, b in task.result():
+                        self.assertEqual(a, b)
+            self.assertEqual(self.client(number).call("MGET", "a", "b"), [b"800", b"800"])
+
     def test_pubsub(self):
         with server(self.root) as (number, _):
             c = self.client(number)
             self.assertEqual(c.call("psubscribe", "log:*"), [b"psubscribe", b"log:*", 1])
             self.assertEqual(self.client(number).call("publish", "log:1", "value"), 1)
             self.assertEqual(read(c.stream), [b"pmessage", b"log:*", b"log:1", b"value"])
+
+    def test_parallel_pubsub(self):
+        with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
+            done = []
+            def publisher(p):
+                client = Client(number)
+                try:
+                    i = 0
+                    while not done:
+                        client.sock.sendall(b"".join(frame("PUBLISH", "news", f"{p}:{i + j}") for j in range(16)))
+                        for _ in range(16):
+                            read(client.stream)
+                        i += 16
+                finally:
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                tasks = [pool.submit(publisher, p) for p in range(4)]
+                try:
+                    for _ in range(20):
+                        sub = Client(number)
+                        try:
+                            self.assertEqual(sub.call("SUBSCRIBE", "news"), [b"subscribe", b"news", 1])
+                            last = {}
+                            for _ in range(50):
+                                kind, channel, text = read(sub.stream)
+                                self.assertEqual((kind, channel), (b"message", b"news"))
+                                p, i = map(int, text.split(b":"))
+                                self.assertGreater(i, last.get(p, -1))
+                                last[p] = i
+                        finally:
+                            sub.close()
+                finally:
+                    done.append(True)
+                    for task in tasks:
+                        task.result()
+
+    def test_parallel_recovery(self):
+        with server(self.root, "--threads", "4") as (number, proc):
+            def worker(n):
+                client = Client(number)
+                try:
+                    client.sock.sendall(b"".join(frame("INCR", f"c{n}") + frame("SET", f"k{n}:{i}", i) for i in range(250)))
+                    return [read(client.stream) for _ in range(500)][-2]
+                finally:
+                    client.close()
+            with concurrent.futures.ThreadPoolExecutor(16) as pool:
+                self.assertEqual(list(pool.map(worker, range(16))), [250] * 16)
+            proc.kill()
+            proc.wait()
+        subprocess.run([BIN, "check-aof", "--directory", str(self.root)], check=True, capture_output=True)
+        with server(self.root) as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("MGET", *[f"c{n}" for n in range(16)]), [b"250"] * 16)
+            self.assertEqual(c.call("DBSIZE"), 16 * 251)
+            self.assertEqual(c.call("MGET", *[f"k{n}:249" for n in range(16)]), [b"249"] * 16)
 
     def test_recovery(self):
         with server(self.root, "--aof-fsync", "always") as (number, proc):

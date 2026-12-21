@@ -14,6 +14,7 @@ pub class Session
   property db = 0
   property auth : Bool
   property quit = false
+  property pushing = false
   property name = ""
   property multi = false
   property failed = false
@@ -39,6 +40,8 @@ pub class Session
 end
 
 pub class Engine
+  QUIT = 1
+  PUSH = 2
   getter journal : Journal
   getter clients = {} of Int64 => Session
   getter config : Config
@@ -46,7 +49,6 @@ pub class Engine
   getter primary_port : Int32
   getter commands = 0_i64
   getter sequence = 0_i64
-  property stopping = false
   property snapshot_requested = false
   property rewrite_requested = false
   property upstream_id = "?"
@@ -56,6 +58,8 @@ pub class Engine
   @limit : Int64
   @policy : String
   @watching = {} of Int64 => Session
+  @replies = Replies.new
+  @partial = Resp.new
 
   def initialize(@config : Config)
     @journal = Journal.new(@config)
@@ -72,10 +76,106 @@ pub class Engine
     session
   end
 
+  # A new session's id and the channel its pushed messages and replies arrive on.
+  def open : {Int64, Channel(String)}
+    session = connect
+    {session.id, session.messages}
+  end
+
   def disconnect(c : Session) : Nil
     @clients.delete(c.id)
     @watching.delete(c.id)
     c.messages.close
+  end
+
+  def disconnect(id : Int64) : Nil
+    if c = @clients[id]?
+      disconnect(c)
+    end
+  end
+
+  # Runs the complete requests in data from pos, stopping once 64 KiB of replies are ready.
+  # Answers the replies, where the next request starts, the length an unfinished one needs
+  # and QUIT and PUSH bits. A pushing session's replies go to its channel here, under the
+  # lock, so no message published after a reply can overtake it.
+  def serve(id : Int64, data : String, pos : Int32) : {String, Int32, Int32, Int32}
+    c = @clients[id]?
+    return {"", data.bytesize, 0, QUIT} unless c
+    replies = @replies
+    replies.clear
+    first = ""
+    needed = 0
+    while pos < data.bytesize
+      kind, key, value, after = Resp.simple(data, pos)
+      if kind == 1
+        unless first.empty?
+          replies << first
+          first = ""
+        end
+        reply = fetch_string(c, key, replies)
+        pos = after
+      elsif kind == 2
+        reply = store_string(c, key, value)
+        pos = after
+      else
+        @partial.needed = 0
+        frame = Resp.read(data, pos, partial: @partial)
+        if frame.nil?
+          needed = @partial.needed
+          break
+        end
+        if frame.is_a?(Bool)
+          reply = Resp.error("Protocol error")
+          c.quit = true
+          pos = data.bytesize
+        else
+          args, pos = frame
+          reply = command(c, args)
+          c.pushing = true if c.channels.size > 0 || c.patterns.size > 0
+        end
+      end
+      unless reply.empty?
+        if first.empty? && replies.bytesize == 0
+          first = reply
+        else
+          unless first.empty?
+            replies << first
+            first = ""
+          end
+          replies << reply
+        end
+      end
+      break if c.quit || replies.bytesize >= 65536 || first.bytesize >= 65536
+    end
+    @journal.flush
+    output = replies.bytesize > 0 ? String.new(replies.bytes) : first
+    flags = c.quit ? QUIT : 0
+    if c.pushing
+      flags |= PUSH
+      unless output.empty?
+        # A subscriber that leaves 128 batches unread is dropped, as Redis drops one over its output limit.
+        if c.messages.send_ready?
+          c.messages.send(output)
+        else
+          c.quit = true
+          flags |= QUIT
+        end
+        output = ""
+      end
+    end
+    {output, pos, needed, flags}
+  end
+
+  # Applies a batch the primary at host and port sent, unless replication moved meanwhile.
+  def follow(host : String, port : Int32, id : String, offset : Int64, batch : String) : Nil
+    return unless @primary == host && @primary_port == port
+    unless batch.empty?
+      @journal.restore(batch)
+      @journal.commit(batch)
+      @clients.each_value { |client| client.changed = true if client.watched.size > 0 }
+    end
+    @upstream_id = id
+    @upstream_offset = offset
   end
 
   def used : Int64
