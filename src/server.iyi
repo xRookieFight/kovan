@@ -205,9 +205,9 @@ pub class Server
       end
       if tls = link.tls
         stream = TlsServer.over(socket, tls)
-        exchange(stream, link, engine, id, messages) if stream.is_a?(TlsServer)
+        exchange(stream, socket, link, engine, id, messages) if stream.is_a?(TlsServer)
       else
-        exchange(socket, link, engine, id, messages)
+        exchange(socket, socket, link, engine, id, messages)
       end
       own.cancel_children
       0
@@ -215,9 +215,9 @@ pub class Server
     engine.lock { |e| e.disconnect(id) }
   end
 
-  private def self.exchange(io : IyiSocket | TlsServer, link : Link, engine : Access, id : Int64, messages : Channel(String)) : Nil
+  private def self.exchange(io : IyiSocket | TlsServer, socket : IyiSocket, link : Link, engine : Access, id : Int64, messages : Channel(String)) : Nil
     group do |g|
-      read_requests(io, link, engine, id, messages, g)
+      read_requests(io, socket, link, engine, id, messages, g)
       messages.close
       0
     end
@@ -238,7 +238,7 @@ pub class Server
     end
   end
 
-  private def self.read_requests(io : IyiSocket | TlsServer, link : Link, engine : Access, id : Int64, messages : Channel(String), g : IyiGroup) : Nil
+  private def self.read_requests(io : IyiSocket | TlsServer, socket : IyiSocket, link : Link, engine : Access, id : Int64, messages : Channel(String), g : IyiGroup) : Nil
     data = ""
     needed = 0
     pushing = false
@@ -283,6 +283,8 @@ pub class Server
         reply, pos, needed, flags = result
         if flags & Engine::PUSH != 0 && !pushing
           pushing = true
+          # A subscriber has nothing to send, so its silence is no sign of an idle client.
+          socket.read_timeout_ms = nil
           push_writer(g, io, messages)
         end
         return if io.closed?

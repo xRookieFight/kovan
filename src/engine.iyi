@@ -24,9 +24,10 @@ pub class Session
   getter watched = {} of String => Bool
   getter channels = {} of String => Bool
   getter patterns = {} of String => Bool
-  getter messages = Channel(String).new(128)
+  getter messages : Channel(String)
 
-  def initialize(@id : Int64, @auth : Bool)
+  def initialize(@id : Int64, @auth : Bool, queue_size : Int32)
+    @messages = Channel(String).new(queue_size)
   end
 
   def reset : Nil
@@ -49,6 +50,7 @@ pub class Engine
   getter primary_port : Int32
   getter commands = 0_i64
   getter sequence = 0_i64
+  getter overflows = 0_i64
   property snapshot_requested = false
   property rewrite_requested = false
   property upstream_id = "?"
@@ -57,6 +59,9 @@ pub class Engine
   @bulk_headers = Array(String).new(1024) { |n| "$#{n}\r\n" }
   @limit : Int64
   @policy : String
+  @queue_size : Int32
+  @disabled : Hash(String, Bool)
+  @shortcuts : Bool
   @watching = {} of Int64 => Session
   @replies = Replies.new
   @partial = Resp.new
@@ -67,11 +72,29 @@ pub class Engine
     @primary_port = @config.int("primary_port")
     @limit = @config.bytes("max_memory")
     @policy = @config["eviction_policy"]
+    @queue_size = @config.int("pubsub_queue")
+    @disabled = Engine.disabled(@config)
+    @shortcuts = !@disabled.has_key?("GET") && !@disabled.has_key?("SET")
+  end
+
+  # The commands disabled_commands names. A name Kovan does not know is a typo that would
+  # leave the intended command open, so it is refused.
+  def self.disabled(config : Config) : Hash(String, Bool)
+    rules = Registry.new.rules
+    names = {} of String => Bool
+    config["disabled_commands"].split(',').each do |entry|
+      name = entry.strip.upcase
+      next if name.empty?
+      raise "unknown command #{name} in disabled_commands" unless rules.has_key?(name)
+      raise "#{name} can not be disabled" if ["AUTH", "HELLO", "QUIT"].includes?(name)
+      names[name] = true
+    end
+    names
   end
 
   def connect : Session
     @sequence += 1
-    session = Session.new(@sequence, @config.password.empty?)
+    session = Session.new(@sequence, @config.password.empty?, @queue_size)
     @clients[@sequence] = session
     session
   end
@@ -112,7 +135,7 @@ pub class Engine
   def serve(id : Int64, data : String, pos : Int32, replies : Replies) : {String, Int32, Int32, Int32}
     replies.clear
     c = @clients[id]?
-    return {"", data.bytesize, 0, QUIT} unless c
+    return {"", data.bytesize, 0, QUIT} if c.nil? || c.quit
     first = ""
     needed = 0
     while pos < data.bytesize
@@ -167,10 +190,11 @@ pub class Engine
         replies.clear
       end
       unless output.empty?
-        # A subscriber that leaves 128 batches unread is dropped, as Redis drops one over its output limit.
+        # A subscriber that stops reading is dropped, as Redis drops one over its output limit.
         if c.messages.send_ready?
           c.messages.send(output)
         else
+          @overflows += 1
           c.quit = true
           flags |= QUIT
         end
@@ -197,7 +221,7 @@ pub class Engine
   end
 
   def metrics : String
-    "kovan_connected_clients #{@clients.size}\nkovan_commands_total #{@commands}\nkovan_memory_bytes #{used}\nkovan_evicted_keys_total #{@journal.stores.sum { |db| db.evicted }}\nkovan_replication_offset #{@journal.offset}\n"
+    "kovan_connected_clients #{@clients.size}\nkovan_commands_total #{@commands}\nkovan_memory_bytes #{used}\nkovan_evicted_keys_total #{@journal.stores.sum { |db| db.evicted }}\nkovan_replication_offset #{@journal.offset}\nkovan_subscriber_overflows_total #{@overflows}\n"
   end
 
   def finish : Nil
@@ -242,7 +266,7 @@ pub class Engine
   end
 
   private def ordinary?(c : Session) : Bool
-    c.auth && !c.multi && c.channels.empty? && c.patterns.empty?
+    @shortcuts && c.auth && !c.multi && c.channels.empty? && c.patterns.empty?
   end
 
   def fetch_string(c : Session, key : String, batch : Replies? = nil) : String
@@ -302,6 +326,10 @@ pub class Engine
     unless rule
       c.failed = true if c.multi
       return Resp.error("unknown command")
+    end
+    if @disabled.has_key?(cmd)
+      c.failed = true if c.multi
+      return "-NOPERM the '#{cmd.downcase}' command is disabled\r\n"
     end
     if a.size < rule[0] || (rule[1] != 0 && a.size > rule[1])
       c.failed = true if c.multi
@@ -373,7 +401,7 @@ pub class Engine
     if @config.password.empty?
       return Resp.error("AUTH called without a configured password")
     end
-    c.auth = user == "default" && Subtle.constant_time_compare(password, @config.password)
+    c.auth = user == @config["username"] && Subtle.constant_time_compare(password, @config.password)
     c.auth ? "+OK\r\n" : "-WRONGPASS invalid username or password\r\n"
   end
 
@@ -389,7 +417,7 @@ pub class Engine
     when "QUIT"
       c.quit = true
       return ok
-    when "AUTH" then return authenticate(c, a.last, a.size == 3 ? a[1] : "default")
+    when "AUTH" then return authenticate(c, a.last, a.size == 3 ? a[1] : @config["username"])
     when "HELLO"
       return "-NOPROTO unsupported protocol version\r\n" unless (a[1]? || "2") == "2"
       if a.size >= 5 && a[2].upcase == "AUTH"
@@ -397,7 +425,7 @@ pub class Engine
         return reply unless c.auth
       end
       return "-NOAUTH Authentication required.\r\n" unless c.auth
-      return Resp.array([Resp.bulk("server"), Resp.bulk("kovan"), Resp.bulk("version"), Resp.bulk("1.0.0"), Resp.bulk("proto"), Resp.integer(2), Resp.bulk("id"), Resp.integer(c.id), Resp.bulk("mode"), Resp.bulk("standalone"), Resp.bulk("role"), Resp.bulk(@primary.empty? ? "master" : "slave")])
+      return Resp.array([Resp.bulk("server"), Resp.bulk("kovan"), Resp.bulk("version"), Resp.bulk("1.1.0"), Resp.bulk("proto"), Resp.integer(2), Resp.bulk("id"), Resp.integer(c.id), Resp.bulk("mode"), Resp.bulk("standalone"), Resp.bulk("role"), Resp.bulk(@primary.empty? ? "master" : "slave")])
     when "UNWATCH"
       c.watched.clear
       c.changed = false
@@ -427,7 +455,7 @@ pub class Engine
       return "+Background append only file rewriting started\r\n"
     when "INFO"
       role = @primary.empty? ? "master" : "slave"
-      return Resp.bulk("# Server\r\nkovan_version:1.0.0\r\n# Clients\r\nconnected_clients:#{@clients.size}\r\n# Memory\r\nused_memory:#{used}\r\n# Stats\r\ntotal_commands_processed:#{@commands}\r\n# Replication\r\nrole:#{role}\r\nmaster_repl_offset:#{@journal.offset}\r\n")
+      return Resp.bulk("# Server\r\nkovan_version:1.1.0\r\n# Clients\r\nconnected_clients:#{@clients.size}\r\n# Memory\r\nused_memory:#{used}\r\n# Stats\r\ntotal_commands_processed:#{@commands}\r\n# Replication\r\nrole:#{role}\r\nmaster_repl_offset:#{@journal.offset}\r\n")
     when "CONFIG"
       return Resp.error("only CONFIG GET is supported") unless a[1].upcase == "GET"
       key = a[2].downcase
@@ -511,8 +539,8 @@ pub class Engine
 
   private def shrinks?(cmd : String) : Bool
     case cmd
-    when "DEL", "FLUSHDB", "EXPIRE", "PEXPIRE", "LPOP", "RPOP", "SREM", "ZREM", "HDEL" then true
-    else                                                                                    false
+    when "DEL", "GETDEL", "FLUSHDB", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "LPOP", "RPOP", "SREM", "ZREM", "HDEL" then true
+    else                                                                                                                       false
     end
   end
 
@@ -537,17 +565,29 @@ pub class Engine
   private def publish(topic : String, text : String) : String
     count = 0
     @clients.each_value do |client|
-      if client.channels.has_key?(topic) && client.messages.send_ready?
-        client.messages.send(Resp.pack(["message", topic, text]))
+      if client.channels.has_key?(topic) && deliver(client, Resp.pack(["message", topic, text]))
         count += 1
       end
       client.patterns.each_key do |pattern|
-        if Store.matches?(pattern, topic) && client.messages.send_ready?
-          client.messages.send(Resp.pack(["pmessage", pattern, topic, text]))
+        if Store.matches?(pattern, topic) && deliver(client, Resp.pack(["pmessage", pattern, topic, text]))
           count += 1
         end
       end
     end
     Resp.integer(count)
+  end
+
+  # Queues a message, or closes a subscriber whose queue is full. Its client then reconnects
+  # and knows it missed something, which a silently skipped message would not tell it.
+  private def deliver(client : Session, message : String) : Bool
+    return false if client.quit
+    if client.messages.send_ready?
+      client.messages.send(message)
+      return true
+    end
+    client.quit = true
+    client.messages.close
+    @overflows += 1
+    false
   end
 end

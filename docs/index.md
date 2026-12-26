@@ -14,7 +14,9 @@ Kovan defaults to one thread, which avoids lock contention on pipelined requests
 
 ## Security and monitoring
 
-Keep protected mode enabled. Set KOVAN_PASSWORD in the service environment. All authenticated clients share the same permissions. A failed AUTH revokes the current session's access until authentication succeeds again. Keep the port on a private network. For TLS set tls_enabled to true and provide readable PEM files in cert and key. Run check-config to load both files with the same TLS configuration as the server. Verify the certificate with your client. Restrict the data directory to the service account.
+Keep protected mode enabled. Set KOVAN_PASSWORD in the service environment. Clients that send a user name have to send the one in username, which is default unless you change it. All authenticated clients share the same permissions. List commands nobody should run in disabled_commands, separated by commas, for example FLUSHALL,FLUSHDB,KEYS,CONFIG. Disabling PSYNC also keeps replicas from connecting. A failed AUTH revokes the current session's access until authentication succeeds again. Keep the port on a private network. For TLS set tls_enabled to true and provide readable PEM files in cert and key. Run check-config to load both files with the same TLS configuration as the server. Verify the certificate with your client. Restrict the data directory to the service account.
+
+The timeout option closes connections that stay silent. A connection that has subscribed is exempt. A subscriber with more than pubsub_queue unread messages, 1024 by default, is disconnected, and kovan_subscriber_overflows_total counts how often that happened. One pipeline that publishes more messages than the queue holds can fill it before the subscriber gets a turn.
 
 Use INFO for server counters. Enable metrics to expose the local HTTP endpoint on 127.0.0.1 port 9121. Use log_format = "json" for machine readable logs. Check port conflicts and directory permissions first if startup fails.
 

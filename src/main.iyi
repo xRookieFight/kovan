@@ -1,6 +1,7 @@
 module src/main
 
 import src/config::{Config}
+import src/engine::{Engine}
 import src/journal::{Journal}
 import src/server::{Server}
 import src/protocol::{Resp}
@@ -78,13 +79,14 @@ end
 config = Config.new(Program.args)
 mode = config.args.first? || "serve"
 case mode
-when "--version" then puts "Kovan 1.0.0"
+when "--version" then puts "Kovan 1.1.0"
 when "--help"
   puts "kovan [serve|ping|cli|benchmark|check-config|check-snapshot|check-aof]"
   puts "Options: --config PATH --bind HOST --port PORT --directory DIR"
   puts "Use kovan cli -- COMMAND [ARGS] to send a request."
 when "check-config"
   Server.load_tls(config)
+  Engine.disabled(config)
   puts "Configuration OK"
 when "check-snapshot", "check-aof"
   journal = Journal.new(config)

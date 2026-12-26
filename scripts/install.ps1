@@ -1,7 +1,7 @@
 param([string]$Destination = "$HOME\.local\bin")
 $ErrorActionPreference = 'Stop'
 $base = $env:KOVAN_RELEASE_URL
-if (!$base) { $base = 'https://github.com/xRookieFight/kovan/releases/download/v1.0.0' }
+if (!$base) { $base = 'https://github.com/xRookieFight/kovan/releases/download/v1.1.0' }
 $name = 'kovan-windows-amd64.exe'
 $temp = New-TemporaryFile
 try {

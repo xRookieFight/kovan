@@ -5,7 +5,7 @@ import src/engine::{Engine}
 import src/protocol::{Resp}
 import std/list::{List}
 
-engine = Engine.new(Config.new(["--aof-enabled", "false"]))
+engine = Engine.new(Config.new(["--aof-enabled", "false", "--pubsub-queue", "128"]))
 a = engine.connect
 b = engine.connect
 engine.command(a, ["WATCH", "x"])
@@ -46,7 +46,10 @@ raise "subscribed write" unless engine.store_string(a, "x", "4").starts_with?("-
 end
 raise "full queue" unless engine.command(b, ["PUBLISH", "updates", "extra"]) == ":0\r\n"
 raise "other clients blocked" unless engine.command(b, ["PING"]) == "+PONG\r\n"
-raise "slow subscriber" unless engine.serve(a.id, Resp.pack(["PING"]), 0) == {"", 14, 0, Engine::QUIT | Engine::PUSH}
+raise "slow subscriber" unless a.quit && a.messages.closed? && engine.overflows == 1
+raise "dropped session" unless engine.serve(a.id, Resp.pack(["PING"]), 0) == {"", 14, 0, Engine::QUIT}
+128.times { raise "unread message" unless a.messages.receive == Resp.pack(["message", "updates", "value"]) }
+raise "message after the drop" unless a.messages.receive.is_a?(ChannelClosed)
 
 batch = Resp.pack(["SET", "p", "1"]) + Resp.pack(["GET", "p"]) + "*2\r\n$3\r\nGET\r\n$100\r\np"
 served = engine.serve(b.id, batch, 0)
@@ -127,3 +130,18 @@ raise "failed auth revokes" if locked.command(stranger, ["AUTH", "wrong"]) != "-
 hello = locked.connect
 raise "hello auth" unless locked.command(hello, ["HELLO", "2", "AUTH", "default", "local-secret"]).starts_with?("*")
 raise "hello session" unless hello.auth
+
+entries = [] of String
+Config.new(["--aof-enabled", "false", "--username", "app", "--disabled-commands", "flushall, GET"]).frozen.each { |entry| entries << entry }
+entries[entries.size - 1] = "local-secret"
+named = Engine.new(Config.new(List.new(entries)))
+member = named.connect
+raise "default user" unless named.command(member, ["AUTH", "default", "local-secret"]).starts_with?("-WRONGPASS")
+raise "configured user" unless named.command(member, ["AUTH", "app", "local-secret"]) == "+OK\r\n"
+raise "password alone" unless named.command(member, ["AUTH", "local-secret"]) == "+OK\r\n"
+raise "disabled command" unless named.command(member, ["flushall"]).starts_with?("-NOPERM")
+raise "disabled fast get" unless named.fetch_string(member, "k").starts_with?("-NOPERM")
+raise "enabled command" unless named.store_string(member, "k", "v") == "+OK\r\n"
+named.command(member, ["MULTI"])
+named.command(member, ["FLUSHALL"])
+raise "disabled in multi" unless named.command(member, ["EXEC"]).starts_with?("-EXECABORT")

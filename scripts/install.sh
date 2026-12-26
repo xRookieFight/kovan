@@ -9,7 +9,7 @@ esac
 dest=${1:-"$HOME/.local/bin"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-base=${KOVAN_RELEASE_URL:-https://github.com/xRookieFight/kovan/releases/download/v1.0.0}
+base=${KOVAN_RELEASE_URL:-https://github.com/xRookieFight/kovan/releases/download/v1.1.0}
 name=kovan-$platform
 for file in "$name" SHA256SUMS; do
   curl --retry 3 -fsSL "$base/$file" -o "$tmp/$file"

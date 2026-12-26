@@ -5,6 +5,7 @@ databases = 16
 max_connections = 10000
 timeout = 300
 threads = 1
+pubsub_queue = 1024
 
 [memory]
 max_memory = "512mb"
@@ -20,6 +21,8 @@ aof_fsync = "everysec"
 [security]
 protected_mode = true
 password_env = "KOVAN_PASSWORD"
+username = "default"
+disabled_commands = ""
 tls_enabled = false
 cert = ""
 key = ""

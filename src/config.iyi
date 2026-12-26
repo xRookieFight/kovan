@@ -42,6 +42,7 @@ pub class Config
       "allow_replicaof" => "false", "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
       "metrics_enabled" => "false", "metrics_port" => "9121",
       "log_level" => "info", "log_format" => "text", "threads" => "1",
+      "username" => "default", "disabled_commands" => "", "pubsub_queue" => "1024",
     }
     unless path.empty?
       doc = TOML.parse?(File.read(path))
@@ -121,6 +122,8 @@ pub class Config
     ["snapshot_enabled", "aof_enabled", "protected_mode", "metrics_enabled", "tls_enabled", "allow_replicaof"].each do |key|
       raise "invalid #{key}" unless ["true", "false"].includes?(@values[key])
     end
+    raise "invalid pubsub_queue" unless int("pubsub_queue") > 0 && int("pubsub_queue") <= 1048576
+    raise "invalid username" if @values["username"].strip.empty?
     bytes("max_memory")
     bytes("backlog_size")
     raise "invalid persistence directory" if @values["directory"].empty?

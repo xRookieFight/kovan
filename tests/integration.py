@@ -132,7 +132,9 @@ class Kovan(unittest.TestCase):
         self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
         command += ["--port", "6382"]
         self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
-        for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"], ["--threads", "0"]]:
+        for options in [["--bind", "0.0.0.0"], ["--tls-enabled", "true"], ["--unknown", "1"], ["--threads", "0"],
+                        ["--pubsub-queue", "0"], ["--username", ""], ["--disabled-commands", "FLUSHAL"],
+                        ["--disabled-commands", "AUTH"]]:
             self.assertNotEqual(subprocess.run(command + options, env=env, capture_output=True).returncode, 0)
         missing = str(self.root / "missing.pem")
         for options in [["--bind", "::"], ["--bind", ""], ["--protected-mode", "TRUE"], ["--allow-replicaof", "yes"],
@@ -369,6 +371,48 @@ class Kovan(unittest.TestCase):
             self.assertEqual(c.call("psubscribe", "log:*"), [b"psubscribe", b"log:*", 1])
             self.assertEqual(self.client(number).call("publish", "log:1", "value"), 1)
             self.assertEqual(read(c.stream), [b"pmessage", b"log:*", b"log:1", b"value"])
+
+    def test_idle_timeout_spares_subscribers(self):
+        cert, key = str(self.root / "cert.pem"), str(self.root / "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+        secure = ["--tls-enabled", "true", "--cert", cert, "--key", key]
+        for name, options in [("plain", []), ("threads", ["--threads", "2"]), ("tls", secure)]:
+            with self.subTest(name), server(self.root / name, "--timeout", "1", *options) as (number, _):
+                tls = ssl.create_default_context(cafile=cert) if name == "tls" else None
+                sub, idle = self.client(number, tls), self.client(number, tls)
+                self.assertEqual(sub.call("SUBSCRIBE", "news"), [b"subscribe", b"news", 1])
+                self.assertEqual(idle.call("PING"), b"PONG")
+                time.sleep(2.5)
+                self.assertEqual(idle.stream.read(), b"")
+                self.assertEqual(self.client(number, tls).call("PUBLISH", "news", "late"), 1)
+                self.assertEqual(read(sub.stream), [b"message", b"news", b"late"])
+
+    def test_full_subscriber_is_disconnected(self):
+        with server(self.root, "--pubsub-queue", "8", "--aof-enabled", "false") as (number, _):
+            sub, pub = self.client(number), self.client(number)
+            self.assertEqual(sub.call("SUBSCRIBE", "news"), [b"subscribe", b"news", 1])
+            pub.sock.sendall(frame("PUBLISH", "news", "x") * 50)
+            self.assertEqual([read(pub.stream) for _ in range(50)], [1] * 8 + [0] * 42)
+            for _ in range(8):
+                self.assertEqual(read(sub.stream), [b"message", b"news", b"x"])
+            self.assertEqual(sub.stream.read(), b"")
+            again = self.client(number)
+            self.assertEqual(again.call("SUBSCRIBE", "news"), [b"subscribe", b"news", 1])
+            self.assertEqual(pub.call("PUBLISH", "news", "y"), 1)
+
+    def test_username_and_disabled_commands(self):
+        with server(self.root, "--username", "app", "--disabled-commands", "FLUSHALL,KEYS",
+                    password="local-test") as (number, _):
+            c = self.client(number)
+            self.assertTrue(c.call("AUTH", "default", "local-test").startswith(b"-WRONGPASS"))
+            self.assertEqual(c.call("AUTH", "app", "local-test"), b"OK")
+            self.assertTrue(c.call("FLUSHALL").startswith(b"-NOPERM"))
+            self.assertEqual(c.call("SET", "k", "v"), b"OK")
+            result = subprocess.run([BIN, "ping", "--port", str(number), "--username", "app"],
+                                    env={**os.environ, "KOVAN_PASSWORD": "local-test"}, timeout=10)
+            self.assertEqual(result.returncode, 0)
 
     def test_parallel_pubsub(self):
         with server(self.root, "--aof-enabled", "false", "--threads", "4") as (number, _):
