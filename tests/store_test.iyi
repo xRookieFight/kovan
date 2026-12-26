@@ -280,3 +280,37 @@ raise "zrevrank absent key" unless zr.execute(["ZREVRANK", "none", "a"]) == "$-1
 raise "zrevrank clean" unless zr.dirty.empty? && zr.data["none"]?.nil?
 zr.set_string("s", "1")
 raise "zrevrank wrong type" unless zr.execute(["ZREVRANK", "s", "a"]).starts_with?("-WRONGTYPE")
+
+part = Store.new
+part.execute(["HSET", "h", "a", "1", "b", "2", "c", "3"])
+raise "new hash row" unless part.row("h") == ["hash", "0", "a", "1", "b", "2", "c", "3"]
+part.clean
+part.execute(["HSET", "h", "a", "10"])
+part.execute(["HDEL", "h", "b", "none"])
+part.execute(["HSETNX", "h", "d", "4"])
+raise "whole row once most fields changed" unless part.row("h")[0] == "hash"
+part.clean
+part.execute(["HDEL", "h", "none"])
+raise "nothing removed" unless part.dirty.empty?
+part.execute(["HSET", "h", "a", "11"])
+part.execute(["HDEL", "h", "d"])
+part.execute(["HSET", "h", "e", "5", "f", "6"])
+part.clean
+part.execute(["HINCRBY", "h", "a", "1"])
+part.execute(["HDEL", "h", "f"])
+raise "changed fields" unless part.row("h") == ["fields", "1", "a", "12", "f"]
+part.execute(["PEXPIRE", "h", "100000"])
+part.execute(["HSET", "h", "a", "13"])
+raise "deadline needs the whole row" unless part.row("h")[0] == "hash"
+part.clean
+part.execute(["DEL", "h"])
+raise "gone row" unless part.row("h").empty?
+part.execute(["HSET", "h", "z", "1"])
+raise "recreated row" unless part.row("h") == ["hash", "0", "z", "1"]
+part.execute(["SADD", "s", "a", "b", "c"])
+part.execute(["ZADD", "z", "1", "a", "2", "b"])
+part.clean
+part.execute(["SREM", "s", "a"])
+part.execute(["ZADD", "z", "5", "b"])
+raise "changed members" unless part.row("s") == ["fields", "0", "a"] && part.row("z") == ["fields", "1", "b", "5"]
+raise "accounting after changes" unless part.used == part.data.sum { |key, item| item.measure(key) }

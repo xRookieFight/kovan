@@ -635,6 +635,53 @@ class Kovan(unittest.TestCase):
         check = subprocess.run([BIN, "check-aof", "--directory", str(self.root)], capture_output=True)
         self.assertNotEqual(check.returncode, 0)
 
+    def test_changed_fields_survive_a_crash(self):
+        rng = random.Random(7)
+        def change(c):
+            field = f"f{rng.randrange(40)}"
+            c.call(*rng.choice([
+                ("HSET", "h", field, rng.random()), ("HDEL", "h", field), ("HINCRBY", "n", field, 3),
+                ("SADD", "s", field), ("SREM", "s", field), ("ZADD", "z", rng.randrange(99), field),
+                ("ZREM", "z", field), ("PEXPIRE", "h", 900000), ("HSETNX", "h", field, "x")]))
+        def state(c):
+            return [sorted(zip(*[iter(c.call("HGETALL", key))] * 2)) for key in ("h", "n")] + [
+                sorted(c.call("SMEMBERS", "s")), c.call("ZRANGE", "z", 0, -1, "WITHSCORES"), c.call("PTTL", "h") > 0]
+        with server(self.root, "--snapshot-enabled", "false") as (number, proc):
+            c = self.client(number)
+            for _ in range(1500):
+                change(c)
+            with server(self.root / "replica", "--primary", "127.0.0.1", "--primary-port", str(number)) as (follower, _):
+                replica = self.client(follower)
+                eventually(lambda: state(replica) == state(c))
+                for _ in range(1500):
+                    change(c)
+                eventually(lambda: state(replica) == state(c))
+            before = state(c)
+            proc.kill()
+            proc.wait()
+        with server(self.root, "--snapshot-enabled", "false") as (number, _):
+            self.assertEqual(state(self.client(number)), before)
+
+    def test_log_is_rewritten(self):
+        with server(self.root, "--snapshot-enabled", "false", "--aof-rewrite-size", "64kb") as (number, _):
+            c = self.client(number)
+            c.call("HSET", "h", *[x for i in range(500) for x in (f"f{i}", "v" * 20)])
+            log = self.root / "append.kvn"
+            size = log.stat().st_size
+            self.assertEqual(c.call("HSET", "h", "f1", "w"), 0)
+            eventually(lambda: size < log.stat().st_size < size + 200)
+            for i in range(3000):
+                c.sock.sendall(frame("SET", "k", "x" * 100))
+                read(c.stream)
+            self.assertGreater(3000 * 100, 4 * 65536)
+            eventually(lambda: log.stat().st_size < 65536)
+            self.assertEqual(c.call("SET", "last", "kept"), b"OK")
+        with server(self.root, "--snapshot-enabled", "false") as (number, _):
+            c = self.client(number)
+            self.assertEqual(c.call("HGET", "h", "f1"), b"w")
+            self.assertEqual(c.call("HLEN", "h"), 500)
+            self.assertEqual(c.call("GET", "last"), b"kept")
+
     def test_storage_checks(self):
         with server(self.root) as (number, _):
             c = self.client(number)

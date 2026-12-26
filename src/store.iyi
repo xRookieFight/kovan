@@ -51,6 +51,19 @@ pub class Entry
     @fields ||= {} of String => String
   end
 
+  # Both answer how many bytes the entry grew by.
+  def set_field(name : String, value : String) : Int64
+    old = fields[name]?
+    fields[name] = value
+    return (value.bytesize - old.bytesize).to_i64 if old
+    32_i64 + name.bytesize + value.bytesize
+  end
+
+  def delete_field(name : String) : Int64
+    old = fields.delete(name)
+    old ? -(32_i64 + name.bytesize + old.bytesize) : 0_i64
+  end
+
   def dump : Array(String)
     row = [@kind, @expires.to_s]
     case @kind
@@ -89,6 +102,8 @@ end
 pub class Store
   getter data = {} of String => Entry
   getter dirty = {} of String => Bool
+  # The fields that changed in a dirty key, when nothing else about it did.
+  @changes = {} of String => Hash(String, Bool)
   getter used = 0_i64
   getter evicted = 0_i64
   # Only the latest deadline for each key is live.
@@ -127,6 +142,7 @@ pub class Store
     account(-previous.cost)
     unlink(previous)
     untrack(key) unless @expiring.empty?
+    @changes.delete(key) unless @changes.empty?
     @dirty[key] = true
     true
   end
@@ -142,7 +158,58 @@ pub class Store
     @data[key] = item
     account(item.cost)
     track(key, item.expires)
+    @changes.delete(key) unless @changes.empty?
     @dirty[key] = true
+  end
+
+  # Stores item after the named fields changed and it grew by growth bytes. A big hash is
+  # neither measured nor journaled again for one field.
+  def amend(key : String, item : Entry, names : Array(String), growth : Int64) : Nil
+    if item.fields.size == 0
+      drop(key)
+      return
+    end
+    unless @data.has_key?(key)
+      put(key, item)
+      return
+    end
+    return if names.empty?
+    item.cost += growth
+    account(growth)
+    unlink(item)
+    link(item)
+    changed = @changes[key]?
+    if changed.nil? && !@dirty.has_key?(key)
+      changed = {} of String => Bool
+      @changes[key] = changed
+    end
+    names.each { |name| changed[name] = true } if changed
+    @dirty[key] = true
+  end
+
+  # What a journal row holds after the key: nothing once it is gone, its changed fields when
+  # that is shorter, or all of it.
+  def row(key : String) : Array(String)
+    item = @data[key]?
+    return [] of String unless item
+    changed = @changes[key]?
+    return item.dump if changed.nil? || changed.size >= item.fields.size
+    pairs = [] of String
+    gone = [] of String
+    changed.each_key do |name|
+      if value = item.fields[name]?
+        pairs << name
+        pairs << value
+      else
+        gone << name
+      end
+    end
+    ["fields", (pairs.size // 2).to_s] + pairs + gone
+  end
+
+  def clean : Nil
+    @dirty.clear
+    @changes.clear unless @changes.empty?
   end
 
   # Plain SET without options: drops any TTL and reuses the string entry in place.
@@ -169,6 +236,7 @@ pub class Store
       link(item)
       @data[key] = item
       account(item.cost)
+      @changes.delete(key) unless @changes.empty?
     end
     untrack(key) unless @expiring.empty?
     @dirty[key] = true if dirty
@@ -554,6 +622,8 @@ pub class Store
     value = item || Entry.new("hash")
     fields = value.fields
     count = 0
+    growth = 0_i64
+    names = [] of String
     case a[0]
     when "HGET"
       field = fields[a[2]]?
@@ -579,8 +649,7 @@ pub class Store
     when "HINCRBY"
       sum = increment(fields[a[2]]? || "0", a[3], false)
       return invalid unless sum
-      fields[a[2]] = sum.to_s
-      put(a[1], value)
+      amend(a[1], value, [a[2]], value.set_field(a[2], sum.to_s))
       return Resp.integer(sum)
     when "HINCRBYFLOAT"
       change = Store.float(a[3])
@@ -594,26 +663,30 @@ pub class Store
       sum = base + change
       return Resp.error("increment would produce NaN or Infinity") unless sum.finite?
       formatted = Store.format_float(sum)
-      fields[a[2]] = formatted
-      put(a[1], value)
+      amend(a[1], value, [a[2]], value.set_field(a[2], formatted))
       return Resp.bulk(formatted)
     when "HSETNX"
       return Resp.integer(0) if fields.has_key?(a[2])
-      fields[a[2]] = a[3]
-      put(a[1], value)
+      amend(a[1], value, [a[2]], value.set_field(a[2], a[3]))
       return Resp.integer(1)
     when "HDEL"
-      a[2, a.size - 2].each { |field| count += 1 if fields.delete(field) }
+      a[2, a.size - 2].each do |field|
+        next unless fields.has_key?(field)
+        growth += value.delete_field(field)
+        names << field
+        count += 1
+      end
     when "HSET"
       return syntax unless a.size % 2 == 0
       i = 2
       while i < a.size
         count += 1 unless fields.has_key?(a[i])
-        fields[a[i]] = a[i + 1]
+        growth += value.set_field(a[i], a[i + 1])
+        names << a[i]
         i += 2
       end
     end
-    fields.size == 0 ? drop(a[1]) : put(a[1], value)
+    amend(a[1], value, names, growth)
     Resp.integer(count)
   end
 
@@ -715,23 +788,18 @@ pub class Store
     when "SPOP"
       return Resp.null if members.size == 0
       member = members.keys[Random.rand(members.size)]
-      members.delete(member)
-      members.size == 0 ? drop(a[1]) : put(a[1], value)
+      amend(a[1], value, [member], value.delete_field(member))
       return Resp.bulk(member)
     end
-    count = 0
+    growth = 0_i64
+    names = [] of String
     a[2, a.size - 2].each do |m|
-      if cmd == "SADD"
-        count += 1 unless members.has_key?(m)
-        members[m] = ""
-      elsif members.delete(m)
-        count += 1
-      end
+      next if members.has_key?(m) == (cmd == "SADD")
+      growth += cmd == "SADD" ? value.set_field(m, "") : value.delete_field(m)
+      names << m
     end
-    if count > 0
-      members.size == 0 ? drop(a[1]) : put(a[1], value)
-    end
-    Resp.integer(count)
+    amend(a[1], value, names, growth)
+    Resp.integer(names.size)
   end
 
   private def score_text(number : Float64) : String
@@ -764,14 +832,20 @@ pub class Store
         pending[key] = score_text(number)
         i += 2
       end
-      pending.each { |member, score| scores[member] = score }
-      put(a[1], value)
+      growth = 0_i64
+      pending.each { |member, score| growth += value.set_field(member, score) }
+      amend(a[1], value, pending.keys, growth)
       return cmd == "ZADD" ? Resp.integer(count) : Resp.bulk(scores[a[3]])
     when "ZREM"
-      removed = 0
-      a[2, a.size - 2].each { |m| removed += 1 if scores.delete(m) }
-      scores.size == 0 ? drop(a[1]) : put(a[1], value)
-      return Resp.integer(removed)
+      growth = 0_i64
+      names = [] of String
+      a[2, a.size - 2].each do |m|
+        next unless scores.has_key?(m)
+        growth += value.delete_field(m)
+        names << m
+      end
+      amend(a[1], value, names, growth)
+      return Resp.integer(names.size)
     end
     ordered = scores.keys.sorted do |x, y|
       left = scores[x].to_f? || 0.0

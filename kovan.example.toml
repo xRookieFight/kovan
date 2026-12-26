@@ -17,6 +17,7 @@ snapshot_enabled = true
 snapshot_interval = 900
 aof_enabled = true
 aof_fsync = "everysec"
+aof_rewrite_size = "64mb"
 
 [security]
 protected_mode = true

@@ -36,7 +36,7 @@ pub class Config
       "timeout" => "300", "max_connections" => "10000", "max_memory" => "512mb",
       "eviction_policy" => "allkeys-lru", "directory" => "./data",
       "snapshot_enabled" => "true", "snapshot_interval" => "900",
-      "aof_enabled" => "true", "aof_fsync" => "everysec",
+      "aof_enabled" => "true", "aof_fsync" => "everysec", "aof_rewrite_size" => "64mb",
       "password_env" => "KOVAN_PASSWORD", "protected_mode" => "true",
       "tls_enabled" => "false", "cert" => "", "key" => "",
       "allow_replicaof" => "false", "primary" => "", "primary_port" => "6379", "backlog_size" => "16mb",
@@ -126,6 +126,7 @@ pub class Config
     raise "invalid username" if @values["username"].strip.empty?
     bytes("max_memory")
     bytes("backlog_size")
+    bytes("aof_rewrite_size")
     raise "invalid persistence directory" if @values["directory"].empty?
     raise "invalid fsync policy" unless ["always", "everysec", "no"].includes?(@values["aof_fsync"])
     raise "invalid eviction policy" unless ["allkeys-lru", "noeviction"].includes?(@values["eviction_policy"])

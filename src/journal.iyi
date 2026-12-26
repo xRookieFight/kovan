@@ -38,6 +38,10 @@ pub class Journal
   @aof : Bool
   @always : Bool
   @everysec : Bool
+  @rewrite_size : Int64
+  # The log's size after its last rewrite, 0 until one happened.
+  @compacted = 0_i64
+  @last_check = 0_i64
   @shipping = false
   @appender : IyiIO? = nil
   # Set while the log is written and left set by a write that raised: the log may then end in
@@ -51,6 +55,7 @@ pub class Journal
     @snapshot = @config["directory"] + "/dump.kvn"
     @log = @config["directory"] + "/append.kvn"
     @backlog = @config.bytes("backlog_size")
+    @rewrite_size = @config.bytes("aof_rewrite_size")
     @aof = @config.enabled("aof_enabled")
     @always = @config["aof_fsync"] == "always"
     @everysec = @config["aof_fsync"] == "everysec"
@@ -98,6 +103,8 @@ pub class Journal
       key = row[1]
       if row.size == 2
         db.drop(key)
+      elsif row[2] == "fields"
+        amend(db, key, row)
       else
         raise "invalid storage entry" unless row.size >= 5
         item = Entry.new(row[2])
@@ -116,8 +123,30 @@ pub class Journal
         end
         db.put(key, item)
       end
-      db.dirty.clear
+      db.clean
     end
+  end
+
+  # A row of changed fields: how many pairs follow, the pairs, then the names that are gone.
+  private def amend(db : Store, key : String, row : Array(String)) : Nil
+    item = db.data[key]?
+    raise "changed fields without a value" unless item && ["hash", "set", "zset"].includes?(item.kind)
+    pairs = row[3].to_i?
+    raise "invalid fields" unless pairs && pairs >= 0 && 4_i64 + 2_i64 * pairs <= row.size
+    names = [] of String
+    growth = 0_i64
+    i = 4
+    while i < row.size
+      names << row[i]
+      if i < 4 + 2 * pairs
+        growth += item.set_field(row[i], row[i + 1])
+        i += 2
+      else
+        growth += item.delete_field(row[i])
+        i += 1
+      end
+    end
+    db.amend(key, item, names, growth)
   end
 
   # Replays path and answers how many of its bytes hold whole records. With torn, a last record
@@ -289,7 +318,10 @@ pub class Journal
     write(tmp, "w", record(image), true)
     close if aof
     File.rename(tmp, path)
-    @torn = false if aof
+    if aof
+      @torn = false
+      @compacted = File.size(@log)
+    end
     @last_save = Time.utc.to_unix_ms // 1000 unless aof
   end
 
@@ -322,6 +354,11 @@ pub class Journal
     end
     if @config.enabled("snapshot_enabled") && (force || now // 1000 - @last_save >= @config.int("snapshot_interval"))
       save
+    end
+    if @aof && now - @last_check >= 1000
+      @last_check = now
+      size = File.size(@log)
+      save(true) if size >= @rewrite_size && size >= 2 * @compacted
     end
   end
 

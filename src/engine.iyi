@@ -239,13 +239,10 @@ pub class Engine
       end
       if record
         db.dirty.each_key do |key|
-          item = db.data[key]?
-          args = [index.to_s, key]
-          args = args + item.dump if item
-          rows << Resp.pack(args)
+          rows << Resp.pack([index.to_s, key] + db.row(key))
         end
       end
-      db.dirty.clear
+      db.clean
     end
     return unless touched
     record ? @journal.commit(rows.join("")) : @journal.advance

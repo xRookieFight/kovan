@@ -24,7 +24,7 @@ Use INFO for server counters. Enable metrics to expose the local HTTP endpoint o
 
 Sessions parse RESP requests and dispatch them to the command engine. The store tracks values and expiry times. The journal records mutations and is flushed before a batch of replies leaves the server. Maintenance takes the engine lock, so measure pauses with realistic data sizes.
 
-Snapshots default to 900 seconds. The append journal defaults to everysec, which can lose recent writes on a crash. Choose always for more frequent synchronization or no for operating system buffering. Stop writes, issue SAVE and stop the process before copying the entire data directory. Keep a separate backup.
+Snapshots default to 900 seconds. The append journal defaults to everysec, which can lose recent writes on a crash. The journal is rewritten without the history once it reaches aof_rewrite_size, 64mb by default, and is twice as long as after its last rewrite. Requests wait while that happens. Choose always for more frequent synchronization or no for operating system buffering. Stop writes, issue SAVE and stop the process before copying the entire data directory. Keep a separate backup.
 
 Run kovan check-snapshot --directory PATH and kovan check-aof --directory PATH on copies of dump.kvn and append.kvn when present. If verification fails, preserve the original directory and restore a known good backup into an empty directory. Start on an isolated port and check DBSIZE, sampled values and TTLs before switching clients.
 
