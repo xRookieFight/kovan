@@ -131,3 +131,152 @@ big = Store.new
 raise "bulk lru" unless big.data.keys.all?(&.to_i.odd?) && big.data.size == 500
 big.evict
 raise "bulk lru next" unless !big.data.has_key?("999")
+
+# HSETNX
+hnx = Store.new
+hnx.dirty.clear
+raise "hsetnx new" unless hnx.execute(["HSETNX", "h", "f", "v1"]) == ":1\r\n"
+raise "hsetnx dirty" unless hnx.dirty["h"]?
+raise "hsetnx cost" unless hnx.used == 96 + 1 + 1 + 2 + 32
+hnx.dirty.clear
+raise "hsetnx existing" unless hnx.execute(["HSETNX", "h", "f", "v2"]) == ":0\r\n"
+raise "hsetnx existing clean" unless hnx.dirty.empty?
+raise "hsetnx kept value" unless hnx.execute(["HGET", "h", "f"]) == "$2\r\nv1\r\n"
+hnx.execute(["PEXPIRE", "h", "60000"])
+deadline = hnx.data["h"].expires
+hnx.dirty.clear
+raise "hsetnx second field" unless hnx.execute(["HSETNX", "h", "g", "xyz"]) == ":1\r\n"
+raise "hsetnx keeps ttl" unless hnx.data["h"].expires == deadline
+raise "hsetnx cost 2" unless hnx.used == 96 + 1 + (1 + 2 + 32) + (1 + 3 + 32)
+hnx.set_string("s", "1")
+hnx.dirty.clear
+raise "hsetnx wrong type" unless hnx.execute(["HSETNX", "s", "f", "v"]).starts_with?("-WRONGTYPE")
+raise "hsetnx wrong type clean" unless hnx.dirty.empty?
+
+# INCRBYFLOAT
+flt = Store.new
+flt.dirty.clear
+raise "incrbyfloat new" unless flt.execute(["INCRBYFLOAT", "f", "0.1"]) == "$3\r\n0.1\r\n"
+raise "incrbyfloat dirty" unless flt.dirty["f"]?
+raise "incrbyfloat cost" unless flt.used == 96 + 1 + 3
+raise "incrbyfloat 0.1+0.2" unless flt.execute(["INCRBYFLOAT", "f", "0.2"]) == "$3\r\n0.3\r\n"
+raise "incrbyfloat whole" unless flt.execute(["INCRBYFLOAT", "f", "2.7"]) == "$1\r\n3\r\n"
+raise "incrbyfloat cost shrink" unless flt.used == 96 + 1 + 1
+raise "incrbyfloat negative" unless flt.execute(["INCRBYFLOAT", "f", "-3.5"]) == "$4\r\n-0.5\r\n"
+raise "incrbyfloat zero" unless flt.execute(["INCRBYFLOAT", "f", "0.5"]) == "$1\r\n0\r\n"
+flt.execute(["SET", "f", "10.5", "PX", "60000"])
+flt_deadline = flt.data["f"].expires
+raise "incrbyfloat 10.6" unless flt.execute(["INCRBYFLOAT", "f", "0.1"]) == "$4\r\n10.6\r\n"
+raise "incrbyfloat keeps ttl" unless flt.data["f"].expires == flt_deadline
+flt.execute(["SET", "sci", "5.0e3"])
+raise "incrbyfloat sci" unless flt.execute(["INCRBYFLOAT", "sci", "2.0e2"]) == "$4\r\n5200\r\n"
+raise "incrbyfloat small" unless flt.execute(["INCRBYFLOAT", "tiny", "1e-10"]) == "$12\r\n0.0000000001\r\n"
+flt.execute(["SET", "bad", " 1.0"])
+flt.dirty.clear
+raise "incrbyfloat bad stored" unless flt.execute(["INCRBYFLOAT", "bad", "1"]) == "-ERR value is not a valid float\r\n"
+raise "incrbyfloat bad inc" unless flt.execute(["INCRBYFLOAT", "f", "nope"]) == "-ERR value is not a valid float\r\n"
+raise "incrbyfloat nan" unless flt.execute(["INCRBYFLOAT", "f", "nan"]) == "-ERR value is not a valid float\r\n"
+raise "incrbyfloat inf" unless flt.execute(["INCRBYFLOAT", "f", "inf"]) == "-ERR increment would produce NaN or Infinity\r\n"
+flt.execute(["SET", "huge", "1e308"])
+flt.dirty.clear
+raise "incrbyfloat overflow" unless flt.execute(["INCRBYFLOAT", "huge", "1e308"]) == "-ERR increment would produce NaN or Infinity\r\n"
+raise "incrbyfloat err clean" unless flt.dirty.empty?
+flt.execute(["RPUSH", "lst", "1"])
+flt.dirty.clear
+raise "incrbyfloat wrong type" unless flt.execute(["INCRBYFLOAT", "lst", "1"]).starts_with?("-WRONGTYPE")
+raise "incrbyfloat wrong clean" unless flt.dirty.empty?
+
+# HINCRBYFLOAT
+hf = Store.new
+hf.dirty.clear
+raise "hincrbyfloat new" unless hf.execute(["HINCRBYFLOAT", "h", "a", "0.1"]) == "$3\r\n0.1\r\n"
+raise "hincrbyfloat dirty" unless hf.dirty["h"]?
+raise "hincrbyfloat cost" unless hf.used == 96 + 1 + 1 + 3 + 32
+raise "hincrbyfloat 0.3" unless hf.execute(["HINCRBYFLOAT", "h", "a", "0.2"]) == "$3\r\n0.3\r\n"
+raise "hincrbyfloat whole" unless hf.execute(["HINCRBYFLOAT", "h", "a", "2.7"]) == "$1\r\n3\r\n"
+raise "hincrbyfloat cost shrink" unless hf.used == 96 + 1 + 1 + 1 + 32
+hf.execute(["PEXPIRE", "h", "60000"])
+hf_deadline = hf.data["h"].expires
+raise "hincrbyfloat 10.6" unless hf.execute(["HINCRBYFLOAT", "h", "b", "10.5"]) == "$4\r\n10.5\r\n"
+raise "hincrbyfloat 10.6 step" unless hf.execute(["HINCRBYFLOAT", "h", "b", "0.1"]) == "$4\r\n10.6\r\n"
+raise "hincrbyfloat keeps ttl" unless hf.data["h"].expires == hf_deadline
+raise "hincrbyfloat sci" unless hf.execute(["HINCRBYFLOAT", "h", "c", "5.0e3"]) == "$4\r\n5000\r\n"
+hf.execute(["HSET", "h", "bad", "text", "sp", " 1.0", "huge", "1e308"])
+hf.dirty.clear
+raise "hincrbyfloat bad inc" unless hf.execute(["HINCRBYFLOAT", "h", "a", "x"]) == "-ERR value is not a valid float\r\n"
+raise "hincrbyfloat bad field" unless hf.execute(["HINCRBYFLOAT", "h", "bad", "1"]) == "-ERR hash value is not a float\r\n"
+raise "hincrbyfloat space field" unless hf.execute(["HINCRBYFLOAT", "h", "sp", "1"]) == "-ERR hash value is not a float\r\n"
+raise "hincrbyfloat inf" unless hf.execute(["HINCRBYFLOAT", "h", "a", "-inf"]) == "-ERR increment would produce NaN or Infinity\r\n"
+raise "hincrbyfloat overflow" unless hf.execute(["HINCRBYFLOAT", "h", "huge", "1e308"]) == "-ERR increment would produce NaN or Infinity\r\n"
+raise "hincrbyfloat err clean" unless hf.dirty.empty?
+hf.set_string("s", "1")
+hf.dirty.clear
+raise "hincrbyfloat wrong type" unless hf.execute(["HINCRBYFLOAT", "s", "a", "1"]).starts_with?("-WRONGTYPE")
+raise "hincrbyfloat wrong clean" unless hf.dirty.empty?
+
+# SET options
+st = Store.new
+st.dirty.clear
+raise "set ex nx" unless st.execute(["SET", "k", "v1", "EX", "60", "NX"]) == "+OK\r\n"
+raise "set ex nx ttl" unless st.data["k"].expires > 0 && st.dirty["k"]?
+st.dirty.clear
+raise "set nx ex fail" unless st.execute(["SET", "k", "v2", "NX", "EX", "60"]) == "$-1\r\n"
+raise "set nx fail clean" unless st.dirty.empty?
+raise "set nx get fail" unless st.execute(["SET", "k", "v2", "GET", "NX", "PX", "5000"]) == "$2\r\nv1\r\n"
+raise "set nx get clean" unless st.dirty.empty?
+keep_deadline = st.data["k"].expires
+raise "set xx keepttl get" unless st.execute(["SET", "k", "v3", "KEEPTTL", "XX", "GET"]) == "$2\r\nv1\r\n"
+raise "set keepttl preserved" unless st.data["k"].expires == keep_deadline && st.execute(["GET", "k"]) == "$2\r\nv3\r\n"
+st.dirty.clear
+raise "set xx missing" unless st.execute(["SET", "none", "v", "PX", "1000", "XX"]) == "$-1\r\n"
+raise "set xx missing clean" unless st.dirty.empty?
+raise "set exat" unless st.execute(["SET", "ea", "1", "EXAT", "4102444800"]) == "+OK\r\n"
+raise "set exat value" unless st.data["ea"].expires == 4102444800000_i64
+raise "set pxat" unless st.execute(["SET", "pa", "1", "PXAT", "4102444800123"]) == "+OK\r\n"
+raise "set pxat value" unless st.data["pa"].expires == 4102444800123_i64
+used_before = st.used
+raise "set exat past drop" unless st.execute(["SET", "ea", "2", "EXAT", "1", "GET"]) == "$1\r\n1\r\n"
+raise "set exat past gone" unless st.data["ea"]?.nil? && st.used == used_before - (96 + 2 + 1)
+st.dirty.clear
+raise "set pxat past absent" unless st.execute(["SET", "ghost", "1", "PXAT", "1"]) == "+OK\r\n"
+raise "set pxat past clean" unless st.data["ghost"]?.nil? && st.dirty.empty?
+st.execute(["HSET", "hash", "f", "v"])
+st.dirty.clear
+raise "set get wrong type" unless st.execute(["SET", "hash", "x", "GET"]).starts_with?("-WRONGTYPE")
+raise "set get wrong clean" unless st.dirty.empty?
+raise "set conflict nx xx" unless st.execute(["SET", "k", "v", "NX", "XX"]) == "-ERR syntax error\r\n"
+raise "set conflict ex px" unless st.execute(["SET", "k", "v", "EX", "10", "PX", "1000"]) == "-ERR syntax error\r\n"
+raise "set conflict ex exat" unless st.execute(["SET", "k", "v", "EX", "10", "EXAT", "4102444800"]) == "-ERR syntax error\r\n"
+raise "set conflict exat pxat" unless st.execute(["SET", "k", "v", "EXAT", "4102444800", "PXAT", "4102444800000"]) == "-ERR syntax error\r\n"
+raise "set conflict keepttl ex" unless st.execute(["SET", "k", "v", "KEEPTTL", "EX", "10"]) == "-ERR syntax error\r\n"
+raise "set conflict ex keepttl" unless st.execute(["SET", "k", "v", "EX", "10", "KEEPTTL"]) == "-ERR syntax error\r\n"
+raise "set missing arg" unless st.execute(["SET", "k", "v", "EXAT"]) == "-ERR syntax error\r\n"
+raise "set bad ex 0" unless st.execute(["SET", "k", "v", "EX", "0"]) == "-ERR invalid expire time in 'set' command\r\n"
+raise "set bad px neg" unless st.execute(["SET", "k", "v", "PX", "-5"]) == "-ERR invalid expire time in 'set' command\r\n"
+raise "set bad exat 0" unless st.execute(["SET", "k", "v", "EXAT", "0"]) == "-ERR invalid expire time in 'set' command\r\n"
+raise "set bad pxat neg" unless st.execute(["SET", "k", "v", "PXAT", "-1"]) == "-ERR invalid expire time in 'set' command\r\n"
+raise "set bad ex nonint" unless st.execute(["SET", "k", "v", "EX", "abc"]) == "-ERR value is not an integer or out of range\r\n"
+raise "set err clean" unless st.dirty.empty?
+
+# SMISMEMBER
+sm = Store.new
+sm.execute(["SADD", "tags", "a", "b"])
+sm.dirty.clear
+raise "smismember" unless sm.execute(["SMISMEMBER", "tags", "a", "c", "b", "a"]) == "*4\r\n:1\r\n:0\r\n:1\r\n:1\r\n"
+raise "smismember missing" unless sm.execute(["SMISMEMBER", "absent", "a", "b"]) == "*2\r\n:0\r\n:0\r\n"
+raise "smismember clean" unless sm.dirty.empty? && sm.data["absent"]?.nil?
+sm.set_string("s", "1")
+raise "smismember wrong type" unless sm.execute(["SMISMEMBER", "s", "a"]).starts_with?("-WRONGTYPE")
+
+# ZREVRANK
+zr = Store.new
+zr.execute(["ZADD", "lb", "1", "a", "1", "b", "2", "c"])
+zr.dirty.clear
+raise "zrevrank top" unless zr.execute(["ZREVRANK", "lb", "c"]) == ":0\r\n"
+raise "zrevrank tie high" unless zr.execute(["ZREVRANK", "lb", "b"]) == ":1\r\n"
+raise "zrevrank tie low" unless zr.execute(["ZREVRANK", "lb", "a"]) == ":2\r\n"
+raise "zrevrank absent member" unless zr.execute(["ZREVRANK", "lb", "z"]) == "$-1\r\n"
+raise "zrevrank absent key" unless zr.execute(["ZREVRANK", "none", "a"]) == "$-1\r\n"
+raise "zrevrank clean" unless zr.dirty.empty? && zr.data["none"]?.nil?
+zr.set_string("s", "1")
+raise "zrevrank wrong type" unless zr.execute(["ZREVRANK", "s", "a"]).starts_with?("-WRONGTYPE")

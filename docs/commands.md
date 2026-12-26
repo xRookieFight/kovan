@@ -5,22 +5,24 @@ Send an array of bulk strings. The server accepts pipelined and fragmented reque
 | Area | Commands |
 | :--- | :--- |
 | Connection | PING, ECHO, AUTH, SELECT, HELLO, CLIENT, QUIT |
-| Strings | SET, SETEX, SETNX, GET, GETDEL, MGET, MSET, STRLEN, APPEND, INCR, INCRBY, DECR, DECRBY |
+| Strings | SET, SETEX, SETNX, GET, GETDEL, MGET, MSET, STRLEN, APPEND, INCR, INCRBY, INCRBYFLOAT, DECR, DECRBY |
 | Keys | DEL, EXISTS, TYPE, RENAME, RENAMENX, KEYS, SCAN, RANDOMKEY, DBSIZE, FLUSHDB, FLUSHALL |
 | Expiry | EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, TTL, PTTL, PERSIST |
-| Hashes | HSET, HGET, HMGET, HGETALL, HDEL, HEXISTS, HLEN, HKEYS, HVALS, HINCRBY |
+| Hashes | HSET, HSETNX, HGET, HMGET, HGETALL, HDEL, HEXISTS, HLEN, HKEYS, HVALS, HINCRBY, HINCRBYFLOAT |
 | Lists | LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LLEN, LSET, LREM |
-| Sets | SADD, SREM, SISMEMBER, SCARD, SMEMBERS, SPOP, SUNION, SINTER, SDIFF |
-| Sorted sets | ZADD, ZREM, ZINCRBY, ZRANK, ZSCORE, ZCARD, ZRANGE, ZREVRANGE |
+| Sets | SADD, SREM, SISMEMBER, SMISMEMBER, SCARD, SMEMBERS, SPOP, SUNION, SINTER, SDIFF |
+| Sorted sets | ZADD, ZREM, ZINCRBY, ZRANK, ZREVRANK, ZSCORE, ZCARD, ZRANGE, ZREVRANGE |
 | Transactions | WATCH, UNWATCH, MULTI, EXEC, DISCARD |
 | Pub/Sub | PUBLISH, SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE |
 | Administration | INFO, TIME, CONFIG GET, COMMAND, SAVE, BGSAVE, BGREWRITEAOF, LASTSAVE, ROLE, REPLICAOF, PSYNC |
 
 ## Compatibility notes
 
-SET accepts NX or XX for conditional updates. Use EX for seconds and PX for milliseconds. TTL returns negative two for absent keys and negative one for keys without a deadline. SCAN accepts MATCH and COUNT. Patterns support * and ?. Avoid KEYS on large databases.
+SET accepts NX or XX for conditional updates, GET to return the previous string value, KEEPTTL to preserve an existing deadline, and EX, PX, EXAT or PXAT for relative or Unix epoch expiry, in any order. TTL returns negative two for absent keys and negative one for keys without a deadline. SCAN accepts MATCH and COUNT. Patterns support * and ?. Avoid KEYS on large databases.
 
-Each subscriber has a queue of 128 messages. When the queue fills, new publications for that subscriber are dropped and excluded from the PUBLISH count. Replies to a subscribed client share that queue, so a client that sends a command while 128 entries are unread is disconnected, as Redis disconnects a subscriber over its output buffer limit. Use a durable queue if delivery must be guaranteed.
+INCRBYFLOAT and HINCRBYFLOAT compute with IEEE 754 Float64 and format results as plain decimals without exponents or trailing zeros, rounded to 15 significant digits (exact integers below 2^53 are printed verbatim). Redis uses platform long double with up to 17 fractional digits, so values needing more than 15 significant digits round earlier here.
+
+Each subscriber has a queue of pubsub_queue messages, 1024 by default, which also carries the replies to its own commands. A subscriber whose queue is full is disconnected, as Redis disconnects one over its output buffer limit, and is excluded from the PUBLISH count. Subscribers are exempt from the idle timeout. Use a durable queue if delivery must be guaranteed.
 
 Use ZRANGE with rank indexes and optional WITHSCORES. SPOP takes one key. HELLO, CLIENT and COMMAND implement a subset of Redis discovery. CONFIG GET exposes Kovan option names and accepts the Redis aliases save and appendonly. Background save commands can block request processing. PSYNC is specific to Kovan.
 

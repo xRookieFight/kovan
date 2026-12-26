@@ -3,6 +3,8 @@ module src/store
 import src/protocol::{Resp}
 import std/time::{Time}
 import std/text
+import std/float
+import std/format::{sprintf}
 import std/random::{Random}
 import std/heap::{Heap}
 import std/traits::{Comparable}
@@ -266,6 +268,45 @@ pub class Store
     n
   end
 
+  # Rejects surrounding whitespace and NaN, while keeping infinities so callers report overflow.
+  def self.float(s : String) : Float64?
+    return nil if s.empty?
+    first = s.byte_at(0)
+    last = s.byte_at(s.bytesize - 1)
+    return nil if first <= 32 || first >= 127 || last <= 32 || last >= 127
+    n = s.to_f?
+    return nil unless n && !n.nan?
+    n
+  end
+
+  # Plain decimal with 15 significant digits so Float64 noise like 0.1 + 0.2 prints as 0.3.
+  def self.format_float(value : Float64) : String
+    return "0" if value == 0.0
+    if value.abs < 9007199254740992.0 && value.floor == value
+      return value.to_i64.to_s
+    end
+    raw = sprintf("%.14e", value.abs)
+    e_pos = raw.index('e')
+    return value.to_s unless e_pos
+    mantissa = raw[0, e_pos]
+    exp = raw[e_pos + 1, raw.bytesize - e_pos - 1].to_i
+    digits = mantissa[0, 1] + mantissa[2, mantissa.bytesize - 2]
+    len = digits.bytesize
+    while len > 1 && digits.byte_at(len - 1) == 48
+      len -= 1
+    end
+    digits = digits[0, len]
+    point = exp + 1
+    body = if point <= 0
+             "0." + ("0" * (-point)) + digits
+           elsif point >= digits.bytesize
+             digits + ("0" * (point - digits.bytesize))
+           else
+             digits[0, point] + "." + digits[point, digits.bytesize - point]
+           end
+    value < 0.0 ? "-" + body : body
+  end
+
   def self.bounds(first : Int32, last : Int32, length : Int32) : {Int32, Int32}
     left = first < 0 ? length + first : first
     right = last < 0 ? length + last : last
@@ -409,6 +450,18 @@ pub class Store
       value.text += a[2]
       put(key, value)
       return Resp.integer(value.text.bytesize)
+    when "INCRBYFLOAT"
+      base = item ? Store.float(item.text) : 0.0
+      return Resp.error("value is not a valid float") unless base
+      change = Store.float(a[2])
+      return Resp.error("value is not a valid float") unless change
+      sum = base + change
+      return Resp.error("increment would produce NaN or Infinity") unless sum.finite?
+      formatted = Store.format_float(sum)
+      value = item || Entry.new("string")
+      value.text = formatted
+      put(key, value)
+      return Resp.bulk(formatted)
     else
       value = item || Entry.new("string", "0")
       result = increment(value.text, n == 3 ? a[2] : "1", cmd.starts_with?("DECR"))
@@ -433,35 +486,61 @@ pub class Store
     xx = false
     previous = false
     keep = false
-    deadline = 0_i64
+    expire_mode = ""
+    expire_arg = ""
     i = 3
     if a[0] == "SETEX"
-      seconds = Store.number(a[2])
-      return invalid unless seconds && seconds > 0 && seconds <= 9000000000000000_i64
-      deadline = Time.utc.to_unix_ms + seconds * 1000
+      expire_mode = "EX"
+      expire_arg = a[2]
       i = 4
     end
     while i < a.size
-      case a[i].upcase
+      option = a[i].upcase
+      case option
       when "NX"      then nx = true
       when "XX"      then xx = true
       when "GET"     then previous = true
       when "KEEPTTL" then keep = true
-      when "PX", "EX"
-        return syntax if i + 1 >= a.size || deadline != 0
-        duration = Store.number(a[i + 1])
-        return invalid unless duration && duration > 0 && duration <= 9000000000000000_i64
-        deadline = Time.utc.to_unix_ms + duration * (a[i].upcase == "EX" ? 1000 : 1)
+      when "EX", "PX", "EXAT", "PXAT"
+        return syntax if i + 1 >= a.size || !expire_mode.empty?
+        expire_mode = option
+        expire_arg = a[i + 1]
         i += 1
       else return syntax
       end
       i += 1
     end
-    return syntax if (nx && xx) || (keep && deadline != 0)
+    return syntax if (nx && xx) || (keep && !expire_mode.empty?)
+    now = 0_i64
+    deadline = 0_i64
+    unless expire_mode.empty?
+      duration = Store.number(expire_arg)
+      return invalid unless duration
+      now = Time.utc.to_unix_ms
+      bad_expire = Resp.error("invalid expire time in '#{a[0].downcase}' command")
+      case expire_mode
+      when "EX"
+        return bad_expire if duration <= 0 || duration > (9223372036854775807_i64 - now) // 1000
+        deadline = now + duration * 1000
+      when "PX"
+        return bad_expire if duration <= 0 || duration > 9223372036854775807_i64 - now
+        deadline = now + duration
+      when "EXAT"
+        return bad_expire if duration <= 0 || duration > 9223372036854775_i64
+        deadline = duration * 1000
+      when "PXAT"
+        return bad_expire if duration <= 0
+        deadline = duration
+      end
+    end
     return wrong if previous && old && old.kind != "string"
     reply = previous && old ? Resp.bulk(old.text) : Resp.null
     if (nx && old) || (xx && !old)
       return a[0] == "SETNX" ? Resp.integer(0) : reply
+    end
+    if !keep && deadline > 0 && deadline <= now
+      drop(a[1])
+      return previous ? reply : "+OK\r\n"
     end
     value = Entry.new("string", a[0] == "SETEX" ? a[3] : a[2])
     value.expires = keep && old ? old.expires : deadline
@@ -503,6 +582,26 @@ pub class Store
       fields[a[2]] = sum.to_s
       put(a[1], value)
       return Resp.integer(sum)
+    when "HINCRBYFLOAT"
+      change = Store.float(a[3])
+      return Resp.error("value is not a valid float") unless change
+      base = if existing = fields[a[2]]?
+               Store.float(existing)
+             else
+               0.0
+             end
+      return Resp.error("hash value is not a float") unless base
+      sum = base + change
+      return Resp.error("increment would produce NaN or Infinity") unless sum.finite?
+      formatted = Store.format_float(sum)
+      fields[a[2]] = formatted
+      put(a[1], value)
+      return Resp.bulk(formatted)
+    when "HSETNX"
+      return Resp.integer(0) if fields.has_key?(a[2])
+      fields[a[2]] = a[3]
+      put(a[1], value)
+      return Resp.integer(1)
     when "HDEL"
       a[2, a.size - 2].each { |field| count += 1 if fields.delete(field) }
     when "HSET"
@@ -590,7 +689,13 @@ pub class Store
     case cmd
     when "SCARD"     then return Resp.integer(members.size)
     when "SISMEMBER" then return Resp.integer(members.has_key?(a[2]) ? 1 : 0)
-    when "SMEMBERS"  then return Resp.pack(members.keys)
+    when "SMISMEMBER"
+      result = [] of String
+      a[2, a.size - 2].each do |m|
+        result << Resp.integer(members.has_key?(m) ? 1 : 0)
+      end
+      return Resp.array(result)
+    when "SMEMBERS" then return Resp.pack(members.keys)
     when "SUNION", "SDIFF", "SINTER"
       result = {} of String => Bool
       members.keys.each { |m| result[m] = true }
@@ -673,9 +778,10 @@ pub class Store
       right = scores[y].to_f? || 0.0
       left == right ? (x <=> y) : (left < right ? -1 : 1)
     end
-    if cmd == "ZRANK"
+    if cmd == "ZRANK" || cmd == "ZREVRANK"
       rank = ordered.index(a[2])
-      return rank ? Resp.integer(rank) : Resp.null
+      return Resp.null unless rank
+      return Resp.integer(cmd == "ZREVRANK" ? ordered.size - 1 - rank : rank)
     end
     first = a[2].to_i?
     last = a[3].to_i?
